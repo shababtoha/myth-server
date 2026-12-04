@@ -1,0 +1,12 @@
+{
+  "profiles": {
+    "Godwoven.Server": {
+      "commandName": "Project",
+      "applicationUrl": "http://localhost:8080",
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "ConnectionStrings__Godwoven": "Host=localhost;Port=5432;Database=godwoven;Username=godwoven;Password=godwoven"
+      }
+    }
+  }
+}

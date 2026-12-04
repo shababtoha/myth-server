@@ -1,0 +1,93 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 52819eddc459a544fa27160c1db6f169, type: 3}
+  m_Name: VestalAttendant
+  m_EditorClassIdentifier: Assembly-CSharp::Godwoven.CardDefinition
+  cardId: RO07
+  displayName: VESTAL ATTENDANT
+  subtitle: ROMAN
+  faction: ROMAN
+  tier: COMMON HUMAN
+  classTag: Human
+  artwork: {fileID: 21300000, guid: ed6964ed0eed69c44be9a4424f84923f, type: 3}
+  artworkCrop:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 1
+    height: 1
+  cardLevel: 1
+  borderStyle: {fileID: 11400000, guid: 3f452d758a9b488899d9ddd2bf3feb8b, type: 2}
+  motionProfile: {fileID: 11400000, guid: c738effc2f044a889b4c79cc138b90e3, type: 2}
+  energyCost: 2
+  basePower: 2
+  lightningImmune: 0
+  lightningResistance: 0
+  waterResistance: 0
+  waterImmune: 0
+  arcaneResistance: 0
+  passiveKind: 0
+  armor: 0
+  passiveText: None.
+  abilityText: Order a hearth partner to strike or recover a silenced Roman.
+  offense:
+    displayName: Tend the Flame
+    rulesText: Choose up to one unsilenced allied Numa or Vesta here and Boost it by 1. It strikes up to one enemy mortal here for 1 Arcane damage plus its own damage bonus.
+    effect: 47
+    norseAbility: 0
+    romanAbility: 8
+    targetScope: 0
+    targetClass: 0
+    targetFaction: 
+    targetCardId: 
+    synergyPartnerIds: []
+    moveAfterDamage: 0
+    minTargets: 0
+    maxTargets: 1
+    targetsOtherAllies: 0
+    requiresDistinctTargets: 0
+    damageType: 0
+    amount: 0
+    secondaryAmount: 0
+    bonusThreshold: 0
+    bonusAmount: 0
+    duration: 0
+    destinationScope: 0
+    resetStatusesOnRevival: 0
+    triggerOnPlayOnRevival: 0
+    resurrectionsPerCopy: 0
+  support:
+    displayName: Restore the Rite
+    rulesText: Cleanse and heal up to one other allied Roman mortal here for 1. If Cleanse removed Silence and an allied Vesta is here, Boost the target by 1.
+    effect: 47
+    norseAbility: 0
+    romanAbility: 9
+    targetScope: 0
+    targetClass: 0
+    targetFaction: 
+    targetCardId: 
+    synergyPartnerIds: []
+    moveAfterDamage: 0
+    minTargets: 0
+    maxTargets: 1
+    targetsOtherAllies: 0
+    requiresDistinctTargets: 0
+    damageType: 0
+    amount: 0
+    secondaryAmount: 0
+    bonusThreshold: 0
+    bonusAmount: 0
+    duration: 0
+    destinationScope: 0
+    resetStatusesOnRevival: 0
+    triggerOnPlayOnRevival: 0
+    resurrectionsPerCopy: 0

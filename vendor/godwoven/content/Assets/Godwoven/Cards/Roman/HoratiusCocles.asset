@@ -1,0 +1,93 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 52819eddc459a544fa27160c1db6f169, type: 3}
+  m_Name: HoratiusCocles
+  m_EditorClassIdentifier: Assembly-CSharp::Godwoven.CardDefinition
+  cardId: RO12
+  displayName: HORATIUS COCLES
+  subtitle: ROMAN
+  faction: ROMAN
+  tier: RARE HERO
+  classTag: Hero
+  artwork: {fileID: 21300000, guid: 09f8e62c64040da4dbd155ce82d74f57, type: 3}
+  artworkCrop:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 1
+    height: 1
+  cardLevel: 1
+  borderStyle: {fileID: 11400000, guid: 3f452d758a9b488899d9ddd2bf3feb8b, type: 2}
+  motionProfile: {fileID: 11400000, guid: c738effc2f044a889b4c79cc138b90e3, type: 2}
+  energyCost: 4
+  basePower: 4
+  lightningImmune: 0
+  lightningResistance: 0
+  waterResistance: 0
+  waterImmune: 0
+  arcaneResistance: 0
+  passiveKind: 0
+  armor: 1
+  passiveText: Armor 1 while unsilenced.
+  abilityText: Fortified bridge holder with a Mucius bond.
+  offense:
+    displayName: Hold the Crossing
+    rulesText: "If allied Mucius is here, Boost Horatius by 1. Strike up to one enemy here for 1 Physical damage plus Horatius\u2019s damage bonus. Then give Horatius Anchor through the end of next round."
+    effect: 47
+    norseAbility: 0
+    romanAbility: 18
+    targetScope: 0
+    targetClass: 0
+    targetFaction: 
+    targetCardId: 
+    synergyPartnerIds: []
+    moveAfterDamage: 0
+    minTargets: 0
+    maxTargets: 1
+    targetsOtherAllies: 0
+    requiresDistinctTargets: 0
+    damageType: 0
+    amount: 0
+    secondaryAmount: 0
+    bonusThreshold: 0
+    bonusAmount: 0
+    duration: 0
+    destinationScope: 0
+    resetStatusesOnRevival: 0
+    triggerOnPlayOnRevival: 0
+    resurrectionsPerCopy: 0
+  support:
+    displayName: Stand Behind My Shield
+    rulesText: Give up to one other allied Roman mortal here Armor 1 and Anchor through the end of next round. If the target is wounded Mucius, also give it Ward.
+    effect: 47
+    norseAbility: 0
+    romanAbility: 19
+    targetScope: 0
+    targetClass: 0
+    targetFaction: 
+    targetCardId: 
+    synergyPartnerIds: []
+    moveAfterDamage: 0
+    minTargets: 0
+    maxTargets: 1
+    targetsOtherAllies: 0
+    requiresDistinctTargets: 0
+    damageType: 0
+    amount: 0
+    secondaryAmount: 0
+    bonusThreshold: 0
+    bonusAmount: 0
+    duration: 0
+    destinationScope: 0
+    resetStatusesOnRevival: 0
+    triggerOnPlayOnRevival: 0
+    resurrectionsPerCopy: 0

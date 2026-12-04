@@ -1,0 +1,585 @@
+using Godwoven.Protocol;
+
+namespace Godwoven.Server.Rules;
+
+public sealed record CardFace(
+    string CardId,
+    string Name,
+    string Faction,
+    string ClassTag,
+    string Tier,
+    int Energy,
+    int Power,
+    string Offense,
+    string Defense,
+    bool OffenseLegal,
+    bool DefenseLegal);
+
+public sealed record UnitFace(
+    int UnitId,
+    string CardId,
+    string Name,
+    string Owner,
+    string Lane,
+    int Slot,
+    int Order,
+    int Power,
+    int MaxPower,
+    string ClassTag,
+    string Tier,
+    bool Ward,
+    int Armor);
+
+public sealed class RulesSnapshot
+{
+    public bool Opening { get; init; }
+    public bool AwaitingMulliganA { get; init; }
+    public bool AwaitingMulliganB { get; init; }
+    public bool GameOver { get; init; }
+    public string Outcome { get; init; } = "ongoing";
+    public string? WinnerSeat { get; init; }
+    public string Reason { get; init; } = "";
+    public string Phase { get; init; } = "mulligan";
+    public string? PromptSeat { get; init; }
+    public string OpeningSeat { get; init; } = "a";
+    public int Round { get; init; }
+    public int RoundLimit { get; init; }
+    public int EnergyA { get; init; }
+    public int EnergyB { get; init; }
+    public int GloryA { get; init; }
+    public int GloryB { get; init; }
+    public IReadOnlyList<CardFace> HandA { get; init; } = Array.Empty<CardFace>();
+    public IReadOnlyList<CardFace> HandB { get; init; } = Array.Empty<CardFace>();
+    public IReadOnlyList<UnitFace> Units { get; init; } = Array.Empty<UnitFace>();
+    public IReadOnlyList<int> LegalTargets { get; init; } = Array.Empty<int>();
+    public bool CanPass { get; init; }
+    public bool CanFinish { get; init; }
+    public bool CanSkip { get; init; }
+    public int ForecastChoices { get; init; }
+    public string Message { get; init; } = "";
+}
+
+public abstract record RulesFact;
+public sealed record MulliganResolved(string Seat, int Swapped) : RulesFact;
+public sealed record TurnStarted(string Seat, int Round) : RulesFact;
+public sealed record TurnEnded(string Seat, string Reason) : RulesFact;
+public sealed record CardPlayed(string Seat, string CardId, string Name, string Tier, string Lane, int Slot, int UnitId, int Energy, int Power, string Mode) : RulesFact;
+public sealed record UnitMoved(int UnitId, string CardId, string FromLane, int FromSlot, string ToLane, int ToSlot) : RulesFact;
+public sealed record CombatResolved(int UnitId, string CardId, int Damage, bool Defeated, int RemainingPower) : RulesFact;
+public sealed record AbilityTriggered(string Seat, string CardId, string Ability, string Detail) : RulesFact;
+public sealed record RoundAdvanced(int FromRound, int ToRound, int GloryA, int GloryB, bool MatchEnded) : RulesFact;
+public sealed record GameOverFact(string Outcome, string? WinnerSeat, string Reason, int GloryA, int GloryB) : RulesFact;
+
+public sealed class RulesStep
+{
+    public bool Ok { get; init; }
+    public string ErrorCode { get; init; } = "";
+    public string ErrorMessage { get; init; } = "";
+    public IReadOnlyList<RulesFact> Facts { get; init; } = Array.Empty<RulesFact>();
+    public RulesSnapshot Snapshot { get; init; } = new();
+
+    public static RulesStep Fail(string code, string message, RulesSnapshot snapshot) =>
+        new() { Ok = false, ErrorCode = code, ErrorMessage = message, Snapshot = snapshot };
+}
+
+/// <summary>
+/// One authoritative <see cref="Godwoven.BoardState"/>. Callers serialize access;
+/// the match actor is that serializer.
+/// </summary>
+public sealed class GodwovenRulesSession
+{
+    readonly Godwoven.BoardState _state;
+    readonly Random _random;
+    bool _mulliganA;
+    bool _mulliganB;
+    bool _released;
+    bool _forfeit;
+    string _outcome = "ongoing";
+    string? _winner;
+    string _reason = "";
+
+    GodwovenRulesSession(Godwoven.BoardState state, Random random, string openingSeat, string factionA, string factionB)
+    {
+        _state = state;
+        _random = random;
+        OpeningSeat = openingSeat;
+        FactionA = factionA;
+        FactionB = factionB;
+    }
+
+    public string OpeningSeat { get; }
+    public string Catalog => BattleLibrary.Id;
+    public string FactionA { get; }
+    public string FactionB { get; }
+
+    public static GodwovenRulesSession Open(int seed, int roundLimit)
+    {
+        var library = BattleLibrary.Current;
+        var count = library.Factions.Count;
+        var factionA = library.Factions[Index(seed, count, 0)];
+        var factionB = library.Factions[Index(seed, count, 1)];
+        if (count > 1 && factionA.Id == factionB.Id)
+            factionB = library.Factions[(Index(seed, count, 0) + 1) % count];
+        var hand = Math.Min(10, Math.Min(factionA.Deck.Count, factionB.Deck.Count));
+        var state = new Godwoven.BoardState(
+            BattleLibrary.CopyDeck(factionA), 2, 4, useRoundEnergy: true, mirroredPractice: true,
+            BattleLibrary.CopyDeck(factionB), openingHandSize: hand, openingSeed: seed);
+        state.PracticeRoundLimit = Math.Clamp(roundLimit, 1, 30);
+        var toss = new Random(seed);
+        var aOpens = Godwoven.CoinToss.PlayerOpens(toss);
+        if (!state.BeginOpening()) throw new InvalidOperationException("The rules engine rejected the opening.");
+        if (!state.AssignOpeningSeat(aOpens)) throw new InvalidOperationException("The rules engine rejected the coin toss.");
+        return new GodwovenRulesSession(state, new Random(seed ^ 0x51A7), aOpens ? "a" : "b", factionA.Id, factionB.Id);
+    }
+
+    static int Index(int seed, int count, int salt)
+    {
+        var mixed = unchecked(seed * 31 + salt);
+        if (mixed == int.MinValue) mixed = 1;
+        return Math.Abs(mixed) % count;
+    }
+
+    public RulesSnapshot Snapshot()
+    {
+        Align();
+        var phase = PhaseName();
+        var prompt = PromptSeat();
+        var units = PictureUnits();
+        var ready = _state.Phase is Godwoven.BattlePhase.Ready or Godwoven.BattlePhase.Complete;
+        return new RulesSnapshot
+        {
+            Opening = !_released && !_forfeit && !_state.PracticeEnded,
+            AwaitingMulliganA = !_released && !_mulliganA,
+            AwaitingMulliganB = !_released && !_mulliganB,
+            GameOver = _forfeit || _state.PracticeEnded,
+            Outcome = _forfeit ? _outcome : _state.PracticeEnded ? EngineOutcome() : "ongoing",
+            WinnerSeat = _forfeit ? _winner : _state.PracticeEnded ? WinnerFrom(_state.Outcome) : null,
+            Reason = _forfeit ? _reason : _state.PracticeEnded ? "rounds" : "",
+            Phase = phase,
+            PromptSeat = prompt,
+            OpeningSeat = OpeningSeat,
+            Round = _state.Round,
+            RoundLimit = _state.PracticeRoundLimit,
+            EnergyA = _state.Energy,
+            EnergyB = _state.OpponentEnergy,
+            GloryA = _state.PlayerGlory,
+            GloryB = _state.OpponentGlory,
+            HandA = Hand(true, prompt, ready),
+            HandB = Hand(false, prompt, ready),
+            Units = units,
+            LegalTargets = LegalTargets(),
+            CanPass = prompt != null && ready && !_state.PracticeEnded && !_forfeit,
+            CanFinish = _state.CanFinishAbility,
+            CanSkip = _state.Phase == Godwoven.BattlePhase.DeathChoiceTargets,
+            ForecastChoices = _state.ForecastOptions.Count,
+            Message = _state.Message ?? ""
+        };
+    }
+
+    public RulesStep Mulligan(string seat, IReadOnlyList<string> cardIds)
+    {
+        if (_forfeit || _state.PracticeEnded) return Fail(Err.Phase, "The match is over.");
+        if (_released) return Fail(Err.Phase, "Mulligan is closed.");
+        var player = SeatPlayer(seat);
+        if (player && _mulliganA || !player && _mulliganB) return Fail(Err.Illegal, "That seat already mulliganed.");
+        if (!_state.Mulligan(player, cardIds, _random))
+            return Fail(Err.Illegal, "Mulligan allows at most 4 distinct cards from your hand, and no more than the deck can replace.");
+        if (player) _mulliganA = true;
+        else _mulliganB = true;
+        var facts = new List<RulesFact> { new MulliganResolved(seat, cardIds.Count) };
+        if (_mulliganA && _mulliganB)
+        {
+            if (!_state.ReleaseOpening(_random)) return Fail(Err.Illegal, "The opening could not start.");
+            _released = true;
+            Align();
+            var next = PromptSeat();
+            if (next != null) facts.Add(new TurnStarted(next, _state.Round));
+        }
+        return Ok(facts);
+    }
+
+    public RulesStep Play(string seat, string cardId, string lane, int index)
+    {
+        if (!ReadyFor(seat, out var error)) return error;
+        if (_state.Phase is not (Godwoven.BattlePhase.Ready or Godwoven.BattlePhase.Complete))
+            return Fail(Err.Phase, "Resolve the current ability before playing a card.");
+        if (lane != "offense" && lane != "defense") return Fail(Err.Payload, "Lane must be offense or defense.");
+        var before = Picture();
+        var row = lane == "offense" ? Godwoven.BattleRow.PlayerOffense : Godwoven.BattleRow.PlayerDefense;
+        var mode = lane == "offense" ? Godwoven.PlayMode.Offense : Godwoven.PlayMode.Support;
+        var hand = seat == "a" ? _state.Hand : _state.OpponentHand;
+        var card = hand.Find(item => item.CardId == cardId);
+        if (card == null) return Fail(Err.Illegal, "That card is not in your hand.");
+        var ability = card.Rules.Ability(mode).Name;
+        if (!Godwoven.BattlePlayRouter.TryPlay(_state, cardId, row, index, out var message))
+            return Fail(Err.Illegal, string.IsNullOrWhiteSpace(message) ? "The rules engine rejected that play." : message);
+        var facts = new List<RulesFact>();
+        var played = _state.Units.FindLast(unit => unit.CardId == cardId && unit.IsPlayer == (seat == "a") && unit.Power > 0);
+        if (played != null)
+        {
+            facts.Add(new CardPlayed(seat, cardId, played.Name, Tier(played.ClassTag), LaneName(played.Lane), played.Slot, played.Id, card.Cost, played.Power, lane));
+        }
+        facts.Add(new AbilityTriggered(seat, cardId, ability, _state.Message ?? ability));
+        Diff(before, facts, seat, cardId, null, 0, false);
+        Bound(seat, "played", facts, turnComplete: !Prompting());
+        return Ok(facts);
+    }
+
+    public RulesStep Target(string seat, int unitId)
+    {
+        if (!ReadyFor(seat, out var error)) return error;
+        var before = Picture();
+        var phase = _state.Phase;
+        var facts = new List<RulesFact>();
+        int struck = -1;
+        var damage = 0;
+        var defeated = false;
+        bool ok;
+        if (phase is Godwoven.BattlePhase.PrimaryTarget or Godwoven.BattlePhase.SecondaryTarget)
+        {
+            ok = _state.ResolveStrike(unitId, out damage, out defeated);
+            struck = unitId;
+        }
+        else if (phase == Godwoven.BattlePhase.SupportTarget) ok = _state.ApplySupport(unitId);
+        else if (phase == Godwoven.BattlePhase.DeathChoiceTargets) ok = _state.ChooseDeathTarget(unitId);
+        else if (phase == Godwoven.BattlePhase.FloodMarkTargets) ok = _state.ChooseFloodMark(unitId);
+        else if (phase == Godwoven.BattlePhase.BanishTarget) ok = _state.Banish(unitId);
+        else return Fail(Err.Phase, "Nothing is waiting for a target.");
+        if (!ok) return Fail(Err.Illegal, string.IsNullOrWhiteSpace(_state.Message) ? "That target is not legal." : _state.Message);
+        Diff(before, facts, seat, null, struck, damage, defeated);
+        Bound(seat, "targeted", facts, turnComplete: !Prompting());
+        return Ok(facts);
+    }
+
+    public RulesStep Finish(string seat)
+    {
+        if (!ReadyFor(seat, out var error)) return error;
+        var before = Picture();
+        if (!Godwoven.BattlePlayRouter.TryFinish(_state))
+            return Fail(Err.Illegal, "This ability cannot be finished yet.");
+        var facts = new List<RulesFact>();
+        Diff(before, facts, seat, null, null, 0, false);
+        Bound(seat, "finished", facts, turnComplete: !Prompting());
+        return Ok(facts);
+    }
+
+    public RulesStep Move(string seat, bool retreat)
+    {
+        if (!ReadyFor(seat, out var error)) return error;
+        if (_state.Phase != Godwoven.BattlePhase.SelfMoveChoice) return Fail(Err.Phase, "No move is offered.");
+        var before = Picture();
+        if (!_state.ChooseSelfMove(retreat, out _)) return Fail(Err.Illegal, "The move was rejected.");
+        var facts = new List<RulesFact>();
+        Diff(before, facts, seat, null, null, 0, false);
+        Bound(seat, "moved", facts, turnComplete: !Prompting());
+        return Ok(facts);
+    }
+
+    public RulesStep Resurrect(string seat, int unitId, string lane, int slot)
+    {
+        if (!ReadyFor(seat, out var error)) return error;
+        if (_state.Phase != Godwoven.BattlePhase.ResurrectionTarget) return Fail(Err.Phase, "No resurrection is offered.");
+        if (lane != "offense" && lane != "defense") return Fail(Err.Payload, "Lane must be offense or defense.");
+        var before = Picture();
+        var engineLane = lane == "offense" ? 1 : 0;
+        if (!_state.Resurrect(unitId, engineLane, slot)) return Fail(Err.Illegal, "That resurrection is not legal.");
+        var facts = new List<RulesFact> { new AbilityTriggered(seat, "", "Resurrect", _state.Message ?? "Resurrect") };
+        Diff(before, facts, seat, null, null, 0, false);
+        Bound(seat, "resurrected", facts, turnComplete: !Prompting());
+        return Ok(facts);
+    }
+
+    public RulesStep Forecast(string seat, int index, bool bottom)
+    {
+        if (!ReadyFor(seat, out var error)) return error;
+        if (_state.Phase != Godwoven.BattlePhase.ForecastChoice) return Fail(Err.Phase, "No forecast is offered.");
+        var before = Picture();
+        if (!_state.ChooseForecast(index, bottom)) return Fail(Err.Illegal, "That forecast choice is not legal.");
+        var facts = new List<RulesFact> { new AbilityTriggered(seat, "", "Forecast", _state.Message ?? "Forecast") };
+        Diff(before, facts, seat, null, null, 0, false);
+        Bound(seat, "forecast", facts, turnComplete: !Prompting());
+        return Ok(facts);
+    }
+
+    public RulesStep Discard(string seat, int index)
+    {
+        if (!ReadyFor(seat, out var error)) return error;
+        if (_state.Phase != Godwoven.BattlePhase.MortalHandChoice) return Fail(Err.Phase, "No discard is offered.");
+        if (!_state.ChooseMortalHand(index)) return Fail(Err.Illegal, "That discard is not legal.");
+        var facts = new List<RulesFact>();
+        Bound(seat, "discarded", facts, turnComplete: !Prompting());
+        return Ok(facts);
+    }
+
+    public RulesStep Skip(string seat)
+    {
+        if (!ReadyFor(seat, out var error)) return error;
+        if (_state.Phase != Godwoven.BattlePhase.DeathChoiceTargets) return Fail(Err.Phase, "Nothing can be skipped.");
+        var before = Picture();
+        if (!_state.ChooseDeathTarget(null)) return Fail(Err.Illegal, "The skip was rejected.");
+        var facts = new List<RulesFact>();
+        Diff(before, facts, seat, null, null, 0, false);
+        Bound(seat, "skipped", facts, turnComplete: !Prompting());
+        return Ok(facts);
+    }
+
+    public RulesStep Pass(string seat)
+    {
+        if (!ReadyFor(seat, out var error)) return error;
+        if (_state.Phase is not (Godwoven.BattlePhase.Ready or Godwoven.BattlePhase.Complete))
+            return Fail(Err.Phase, "Resolve the current ability before passing.");
+        bool ok = seat == "b" ? _state.PassOpponentTurn() : Godwoven.BattlePlayRouter.Pass(_state);
+        if (!ok) return Fail(Err.Illegal, string.IsNullOrWhiteSpace(_state.Message) ? "Pass is not legal." : _state.Message);
+        var facts = new List<RulesFact>();
+        Bound(seat, "passed", facts, turnComplete: true);
+        return Ok(facts);
+    }
+
+    public RulesStep Forfeit(string seat, string reason)
+    {
+        if (_forfeit || _state.PracticeEnded) return Fail(Err.Phase, "The match is over.");
+        _forfeit = true;
+        _winner = seat == "a" ? "b" : "a";
+        _outcome = _winner;
+        _reason = string.IsNullOrWhiteSpace(reason) ? "forfeit" : reason;
+        return Ok(new List<RulesFact> { new GameOverFact(_outcome, _winner, _reason, _state.PlayerGlory, _state.OpponentGlory) });
+    }
+
+    public RulesStep Timeout(string seat)
+    {
+        if (_forfeit || _state.PracticeEnded) return Fail(Err.Phase, "The match is over.");
+        if (!_released)
+        {
+            if ((seat == "a" && !_mulliganA) || (seat == "b" && !_mulliganB))
+                return Mulligan(seat, Array.Empty<string>());
+            return Fail(Err.NotYourTurn, "That seat is not resolving a prompt.");
+        }
+        Align();
+        if (PromptSeat() != seat) return Fail(Err.NotYourTurn, "That seat is not on the clock.");
+        var phase = _state.Phase;
+        if (phase is Godwoven.BattlePhase.Ready or Godwoven.BattlePhase.Complete) return Pass(seat);
+        if (phase == Godwoven.BattlePhase.SelfMoveChoice) return Move(seat, false);
+        if (phase == Godwoven.BattlePhase.DeathChoiceTargets) return Skip(seat);
+        if (phase == Godwoven.BattlePhase.ForecastChoice) return Forecast(seat, 0, false);
+        if (phase == Godwoven.BattlePhase.MortalHandChoice) return Discard(seat, 0);
+        if (phase == Godwoven.BattlePhase.ResurrectionTarget)
+        {
+            var fallen = LegalTargets().FirstOrDefault();
+            if (fallen != 0) return Resurrect(seat, fallen, "offense", 0);
+        }
+        var target = LegalTargets().FirstOrDefault();
+        if (target != 0 && LegalTargets().Count > 0 && phase != Godwoven.BattlePhase.ResurrectionTarget)
+            return Target(seat, target);
+        if (_state.CanFinishAbility) return Finish(seat);
+        return Forfeit(seat, "timeout");
+    }
+
+    bool ReadyFor(string seat, out RulesStep error)
+    {
+        error = null!;
+        if (_forfeit || _state.PracticeEnded)
+        {
+            error = Fail(Err.Phase, "The match is over.");
+            return false;
+        }
+        if (!_released)
+        {
+            error = Fail(Err.Phase, "Finish the mulligan first.");
+            return false;
+        }
+        Align();
+        if (PromptSeat() != seat)
+        {
+            error = Fail(Err.NotYourTurn, "It is not your turn.");
+            return false;
+        }
+        return true;
+    }
+
+    void Bound(string seat, string reason, List<RulesFact> facts, bool turnComplete)
+    {
+        if (_state.PracticeEnded && facts.All(fact => fact is not GameOverFact))
+            facts.Add(GameOverFromEngine());
+        if (!turnComplete || _state.PracticeEnded || _forfeit) return;
+        facts.Add(new TurnEnded(seat, reason));
+        CloseRounds(facts);
+        if (_state.PracticeEnded)
+        {
+            if (facts.All(fact => fact is not GameOverFact)) facts.Add(GameOverFromEngine());
+            return;
+        }
+        Align();
+        var next = PromptSeat();
+        if (next != null) facts.Add(new TurnStarted(next, _state.Round));
+    }
+
+    void CloseRounds(List<RulesFact> facts)
+    {
+        while (_state.BothSidesHaveActed && _state.CanAdvanceRound && !_state.PracticeEnded)
+        {
+            var from = _state.Round;
+            if (!_state.AdvanceRound()) break;
+            facts.Add(new RoundAdvanced(from, _state.Round, _state.PlayerGlory, _state.OpponentGlory, _state.PracticeEnded));
+            if (_state.PracticeEnded) return;
+        }
+    }
+
+    void Align()
+    {
+        if (_released && !_forfeit && !_state.PracticeEnded && _state.OpponentResponsePending && _state.ActingPlayer)
+            _state.BeginOpponentTurn();
+    }
+
+    string? PromptSeat()
+    {
+        if (_forfeit || _state.PracticeEnded || !_released) return null;
+        if (_state.Phase == Godwoven.BattlePhase.DeathChoiceTargets)
+            return _state.DeathChoosingPlayer ? "a" : "b";
+        if (!_state.ActingPlayer) return "b";
+        return "a";
+    }
+
+    bool Prompting() => _state.Phase is Godwoven.BattlePhase.PrimaryTarget
+        or Godwoven.BattlePhase.SecondaryTarget
+        or Godwoven.BattlePhase.SupportTarget
+        or Godwoven.BattlePhase.SelfMoveChoice
+        or Godwoven.BattlePhase.ResurrectionTarget
+        or Godwoven.BattlePhase.DeathChoiceTargets
+        or Godwoven.BattlePhase.FloodMarkTargets
+        or Godwoven.BattlePhase.BanishTarget
+        or Godwoven.BattlePhase.ForecastChoice
+        or Godwoven.BattlePhase.MortalHandChoice
+        or Godwoven.BattlePhase.PlaceZeus;
+
+    List<int> LegalTargets()
+    {
+        if (_state.Phase is Godwoven.BattlePhase.PrimaryTarget or Godwoven.BattlePhase.SecondaryTarget or Godwoven.BattlePhase.SupportTarget or Godwoven.BattlePhase.FloodMarkTargets)
+            return _state.Units.Where(unit => _state.CanTarget(unit)).Select(unit => unit.Id).ToList();
+        if (_state.Phase == Godwoven.BattlePhase.ResurrectionTarget)
+            return _state.Fallen.Where(_state.IsEligibleFallen).Select(unit => unit.Id).ToList();
+        if (_state.Phase == Godwoven.BattlePhase.BanishTarget)
+            return _state.Fallen.Where(_state.CanBanish).Select(unit => unit.Id).ToList();
+        return new List<int>();
+    }
+
+    IReadOnlyList<CardFace> Hand(bool player, string? prompt, bool ready)
+    {
+        var hand = player ? _state.Hand : _state.OpponentHand;
+        var energy = player ? _state.Energy : _state.OpponentEnergy;
+        var engineSide = player == _state.ActingPlayer;
+        var seat = player ? "a" : "b";
+        var legal = engineSide && ready && prompt == seat;
+        return hand.Select(card => new CardFace(
+            card.CardId,
+            card.Name,
+            card.Faction,
+            card.ClassTag,
+            Tier(card.ClassTag),
+            card.Cost,
+            card.PrintedPower,
+            card.Rules.Offense.Name,
+            card.Rules.Defense.Name,
+            legal && energy >= card.Cost && _state.CanPlayMode(card.CardId, Godwoven.PlayMode.Offense, 1),
+            legal && energy >= card.Cost && _state.CanPlayMode(card.CardId, Godwoven.PlayMode.Support, 0))).ToList();
+    }
+
+    List<UnitFace> PictureUnits()
+    {
+        var living = _state.Units.Where(unit => unit.Power > 0).ToList();
+        return living.Select(unit =>
+        {
+            var laneMates = living.Where(other => other.IsPlayer == unit.IsPlayer && other.Lane == unit.Lane)
+                .OrderBy(other => other.Slot).ToList();
+            var order = laneMates.FindIndex(other => other.Id == unit.Id);
+            return new UnitFace(
+                unit.Id, unit.CardId, unit.Name, unit.IsPlayer ? "a" : "b", LaneName(unit.Lane), unit.Slot,
+                Math.Max(0, order), unit.Power, unit.MaximumPower, unit.ClassTag, Tier(unit.ClassTag),
+                unit.Ward, unit.Armor);
+        }).ToList();
+    }
+
+    sealed record Pic(int Id, string CardId, bool Player, int Lane, int Slot, int Power);
+
+    List<Pic> Picture() => _state.Units.Where(unit => unit.Power > 0)
+        .Select(unit => new Pic(unit.Id, unit.CardId, unit.IsPlayer, unit.Lane, unit.Slot, unit.Power)).ToList();
+
+    void Diff(List<Pic> before, List<RulesFact> facts, string seat, string? playedCard, int? struck, int struckDamage, bool struckDefeated)
+    {
+        var after = Picture();
+        if (struck.HasValue)
+        {
+            var remaining = after.Find(unit => unit.Id == struck.Value)?.Power ?? 0;
+            var card = before.Find(unit => unit.Id == struck.Value)?.CardId
+                       ?? _state.Units.Find(unit => unit.Id == struck.Value)?.CardId
+                       ?? "";
+            facts.Add(new CombatResolved(struck.Value, card, struckDamage, struckDefeated || remaining == 0, remaining));
+        }
+        foreach (var unit in after)
+        {
+            var prior = before.Find(item => item.Id == unit.Id);
+            if (prior == null)
+            {
+                if (playedCard != null && unit.CardId == playedCard) continue;
+                facts.Add(new AbilityTriggered(seat, unit.CardId, "Summon", unit.CardId + " entered play."));
+                continue;
+            }
+            if (prior.Lane != unit.Lane || prior.Slot != unit.Slot)
+                facts.Add(new UnitMoved(unit.Id, unit.CardId, LaneName(prior.Lane), prior.Slot, LaneName(unit.Lane), unit.Slot));
+            if (unit.Power < prior.Power && struck != unit.Id)
+                facts.Add(new CombatResolved(unit.Id, unit.CardId, prior.Power - unit.Power, false, unit.Power));
+            if (unit.Power > prior.Power)
+                facts.Add(new AbilityTriggered(seat, unit.CardId, "Boost", unit.CardId + " gained power."));
+        }
+        foreach (var unit in before)
+        {
+            if (after.Exists(item => item.Id == unit.Id) || struck == unit.Id) continue;
+            facts.Add(new CombatResolved(unit.Id, unit.CardId, unit.Power, true, 0));
+        }
+    }
+
+    RulesStep Ok(List<RulesFact> facts) => new() { Ok = true, Facts = facts, Snapshot = Snapshot() };
+
+    RulesStep Fail(string code, string message) => RulesStep.Fail(code, message, Snapshot());
+
+    GameOverFact GameOverFromEngine() =>
+        new(EngineOutcome(), WinnerFrom(_state.Outcome), "rounds", _state.PlayerGlory, _state.OpponentGlory);
+
+    string EngineOutcome() => _state.Outcome switch
+    {
+        Godwoven.MatchOutcome.Player => "a",
+        Godwoven.MatchOutcome.Opponent => "b",
+        Godwoven.MatchOutcome.Draw => "draw",
+        _ => "ongoing"
+    };
+
+    static string? WinnerFrom(Godwoven.MatchOutcome outcome) => outcome switch
+    {
+        Godwoven.MatchOutcome.Player => "a",
+        Godwoven.MatchOutcome.Opponent => "b",
+        _ => null
+    };
+
+    static bool SeatPlayer(string seat) => seat == "a";
+
+    static string LaneName(int lane) => lane == 1 ? "offense" : "defense";
+
+    public static string Tier(string? classTag) =>
+        Godwoven.CardCategories.ShortLabel(Godwoven.CardCategories.FromClass(classTag)).ToLowerInvariant();
+
+    string PhaseName()
+    {
+        if (_forfeit || _state.PracticeEnded) return "gameover";
+        if (!_released) return "mulligan";
+        return _state.Phase switch
+        {
+            Godwoven.BattlePhase.PrimaryTarget or Godwoven.BattlePhase.SecondaryTarget or Godwoven.BattlePhase.SupportTarget or Godwoven.BattlePhase.FloodMarkTargets => "target",
+            Godwoven.BattlePhase.SelfMoveChoice => "move",
+            Godwoven.BattlePhase.ResurrectionTarget => "resurrect",
+            Godwoven.BattlePhase.DeathChoiceTargets => "death",
+            Godwoven.BattlePhase.BanishTarget => "banish",
+            Godwoven.BattlePhase.ForecastChoice => "forecast",
+            Godwoven.BattlePhase.MortalHandChoice => "discard",
+            _ => "ready"
+        };
+    }
+}
