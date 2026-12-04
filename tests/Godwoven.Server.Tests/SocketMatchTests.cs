@@ -1,0 +1,167 @@
+using System.Net.WebSockets;
+using System.Text.Json.Nodes;
+using Godwoven.Client;
+using Godwoven.Protocol;
+using Godwoven.Server;
+using Microsoft.AspNetCore.Mvc.Testing;
+
+namespace Godwoven.Server.Tests;
+
+public class GodwovenApp : WebApplicationFactory<Program>
+{
+    protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
+    {
+        builder.UseSetting("Auth:SigningKey", AuthOptions.DevSigningKey);
+        builder.UseSetting("Server:TurnTimeoutSeconds", "0");
+        builder.UseSetting("Server:MulliganTimeoutSeconds", "0");
+        builder.UseSetting("Server:DisconnectGraceSeconds", "30");
+        builder.UseSetting("Server:RoundLimit", "4");
+        builder.UseSetting("Server:HeartbeatIntervalSeconds", "30");
+        builder.UseSetting("Server:HeartbeatTimeoutSeconds", "90");
+        builder.UseSetting("Server:RateLimitPerSecond", "100");
+        builder.UseSetting("Server:RateLimitBurst", "200");
+        builder.UseSetting("Server:ShutdownDrainSeconds", "0");
+    }
+}
+
+public class SocketMatchTests : IClassFixture<GodwovenApp>
+{
+    readonly GodwovenApp _app;
+
+    public SocketMatchTests(GodwovenApp app) => _app = app;
+
+    [Fact]
+    public async Task Health_ready_and_metrics_respond()
+    {
+        var http = _app.CreateClient();
+        var health = await http.GetAsync("/health");
+        var ready = await http.GetAsync("/ready");
+        var metrics = await http.GetStringAsync("/metrics");
+        Assert.True(health.IsSuccessStatusCode);
+        Assert.True(ready.IsSuccessStatusCode);
+        Assert.Contains("godwoven_connections", metrics);
+    }
+
+    [Fact]
+    public async Task Two_players_queue_and_play_to_game_over()
+    {
+        var (a, b) = await Pair("casual");
+        await using var _a = a;
+        await using var _b = b;
+        await Task.WhenAll(ScriptedSeat.PlayUntilOver(a, Cancel()), ScriptedSeat.PlayUntilOver(b, Cancel()));
+        AssertEvents(a);
+        AssertEvents(b);
+    }
+
+    [Fact]
+    public async Task Friend_room_plays_to_game_over()
+    {
+        var http = _app.CreateClient();
+        await using var host = await Connect(http, "Host");
+        await using var guest = await Connect(http, "Guest");
+        var created = await host.CommandAsync(Msg.RoomCreate, new JsonObject());
+        Assert.Equal("result", created.Kind);
+        var code = JsonRead.String(created.Payload, "code");
+        Assert.False(string.IsNullOrWhiteSpace(code));
+        var joined = await guest.CommandAsync(Msg.RoomJoin, new JsonObject { ["code"] = code });
+        Assert.Equal("result", joined.Kind);
+        var started = await host.CommandAsync(Msg.RoomStart, new JsonObject());
+        Assert.Equal("result", started.Kind);
+        Assert.False(string.IsNullOrWhiteSpace(JsonRead.String(started.Payload, "matchId")));
+        await Task.WhenAll(ScriptedSeat.PlayUntilOver(host, Cancel()), ScriptedSeat.PlayUntilOver(guest, Cancel()));
+        AssertEvents(host);
+    }
+
+    [Fact]
+    public async Task A_play_during_mulligan_is_rejected()
+    {
+        var (a, b) = await Pair("casual");
+        await using var _a = a;
+        await using var _b = b;
+        var rejected = await a.CommandAsync(Msg.MatchPlay, new JsonObject
+        {
+            ["cardId"] = "RM01",
+            ["lane"] = "offense",
+            ["index"] = 0
+        });
+        Assert.Equal("error", rejected.Kind);
+        Assert.Equal(Err.Phase, JsonRead.String(rejected.Payload, "code"));
+    }
+
+    [Fact]
+    public async Task A_player_can_resume_after_a_dropped_socket()
+    {
+        var http = _app.CreateClient();
+        var login = await GodwovenClient.GuestAsync(http, "Aria");
+        await using var a = await Connect(http, login);
+        await using var b = await Connect(http, "Bryn");
+        await a.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        await b.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        using var first = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var playing = ScriptedSeat.PlayUntilOver(b, first.Token);
+        await WaitFor(a, Msg.MatchStarted, first.Token);
+        var seen = a.History.Where(item => item.Seq.HasValue).Select(item => item.Seq!.Value).DefaultIfEmpty(0).Max();
+        await a.DisposeAsync();
+        await using var resumed = await Connect(http, login);
+        var resume = await resumed.CommandAsync(Msg.SessionResume, new JsonObject { ["afterSeq"] = seen });
+        Assert.Equal("result", resume.Kind);
+        Assert.True(JsonRead.Long(resume.Payload, "currentSeq") >= seen);
+        Assert.NotNull(resume.Payload?["snapshot"]);
+        await Task.WhenAll(ScriptedSeat.PlayUntilOver(resumed, first.Token), playing);
+        Assert.Contains(resumed.History, item => item.Type == Msg.GameOver);
+    }
+
+    async Task<(GodwovenClient Left, GodwovenClient Right)> Pair(string mode)
+    {
+        var http = _app.CreateClient();
+        var left = await Connect(http, "A");
+        var right = await Connect(http, "B");
+        await left.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = mode });
+        var matched = await right.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = mode });
+        Assert.Equal("result", matched.Kind);
+        Assert.False(string.IsNullOrWhiteSpace(JsonRead.String(matched.Payload, "matchId")));
+        return (left, right);
+    }
+
+    async Task<GodwovenClient> Connect(HttpClient http, string name)
+    {
+        var login = await GodwovenClient.GuestAsync(http, name);
+        return await Connect(http, login);
+    }
+
+    async Task<GodwovenClient> Connect(HttpClient http, GuestLogin login)
+    {
+        var socket = await _app.Server.CreateWebSocketClient().ConnectAsync(
+            new Uri(_app.Server.BaseAddress, "ws?access_token=" + Uri.EscapeDataString(login.AccessToken)),
+            CancellationToken.None);
+        var client = new GodwovenClient();
+        await client.AdoptAsync(socket);
+        return client;
+    }
+
+    static async Task WaitFor(GodwovenClient client, string type, CancellationToken cancellationToken)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (client.History.Any(item => item.Type == type)) return;
+            await Task.Delay(20, cancellationToken);
+        }
+        throw new TimeoutException("Did not observe " + type + ".");
+    }
+
+    static CancellationToken Cancel() => new CancellationTokenSource(TimeSpan.FromSeconds(20)).Token;
+
+    static void AssertEvents(GodwovenClient client)
+    {
+        var types = client.History.Select(item => item.Type).ToHashSet();
+        Assert.Contains(Msg.CardPlayed, types);
+        Assert.Contains(Msg.UnitMoved, types);
+        Assert.Contains(Msg.CombatResolved, types);
+        Assert.Contains(Msg.AbilityTriggered, types);
+        Assert.Contains(Msg.GameOver, types);
+        var sequences = client.History.Where(item => item.Seq.HasValue).Select(item => item.Seq!.Value).ToList();
+        var ordered = sequences.OrderBy(value => value).ToList();
+        Assert.Equal(ordered, sequences.Distinct().OrderBy(value => value).ToList());
+    }
+}

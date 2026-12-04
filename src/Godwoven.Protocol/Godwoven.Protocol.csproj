@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>Godwoven.Protocol</RootNamespace>
+    <Description>Shared WebSocket message contract for the Godwoven server and tools.</Description>
+  </PropertyGroup>
+</Project>

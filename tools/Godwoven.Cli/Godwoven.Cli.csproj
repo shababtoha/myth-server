@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>Godwoven.Cli</RootNamespace>
+    <AssemblyName>godwoven</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Godwoven.Client\Godwoven.Client.csproj" />
+    <ProjectReference Include="..\..\src\Godwoven.Protocol\Godwoven.Protocol.csproj" />
+  </ItemGroup>
+</Project>
