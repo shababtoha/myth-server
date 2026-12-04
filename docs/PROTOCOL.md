@@ -124,7 +124,7 @@ Both seats then receive `queue.matched` (no `seq`):
 }
 ```
 
-Seat `a` is the player who entered the queue first. Casual pairing is first-in, first-out. Ranked pairing waits until the rating gap fits a window of `min(600, 100 + waitedSeconds * 25)` and then pairs the closest legal couple. A background sweep retries ranked pairs about once a second. Ranked matches update an in-memory Elo (K=24). Casual matches do not.
+Seat `a` is the player who entered the queue first. Casual pairing is first-in, first-out. Ranked pairing waits until the rating gap fits a window of `min(600, 100 + waitedSeconds * 25)` and then pairs the closest legal couple. A background sweep retries ranked pairs about once a second. Ranked matches update Elo (K=24) and store the new ratings. Casual matches do not.
 
 `queue.leave` returns `{ "left": true }` or `{ "left": false }`. Dropping the socket also leaves the queue. It does not leave a match; see reconnect.
 
@@ -298,7 +298,7 @@ One card per seat per round. After both seats have acted the server advances the
 
 Closing the socket during a match starts a grace timer (`disconnectGraceSeconds`, default 20). The opponent gets `match.opponent_disconnected`. Reconnect and `session.resume` before the timer ends. When it ends, the missing seat forfeits with reason `disconnect`.
 
-Leaving the queue is immediate. Friend rooms that have not started are left immediately. Finished matches stay in memory for `matchRetentionSeconds` (default 600) so a client can still read the log, then they are dropped.
+Leaving the queue is immediate. Friend rooms that have not started are left immediately. A finished match stays in the process for `matchRetentionSeconds` (default 600) so a client can still resume the live log, and the public event log is also written to the database.
 
 `session.resume` payload `{ "afterSeq": 12 }`. Result:
 

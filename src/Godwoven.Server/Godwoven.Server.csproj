@@ -6,6 +6,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Godwoven.Protocol\Godwoven.Protocol.csproj" />
     <ProjectReference Include="..\Godwoven.Rules\Godwoven.Rules.csproj" />
+    <ProjectReference Include="..\Godwoven.Persistence\Godwoven.Persistence.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.2.1" />

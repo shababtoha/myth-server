@@ -1,4 +1,5 @@
 using System.Threading.Channels;
+using Godwoven.Persistence;
 using Godwoven.Protocol;
 using Godwoven.Server.Rules;
 using System.Text.Json.Nodes;
@@ -46,6 +47,7 @@ public sealed class MatchActor
     readonly List<LogItem> _log = new();
     readonly Dictionary<string, Sub> _subs = new(StringComparer.Ordinal);
     readonly ILogger _logger;
+    readonly IMatchJournal _journal;
     readonly TimeSpan _turnTimeout;
     readonly TimeSpan _mulliganTimeout;
     readonly TimeSpan _grace;
@@ -69,7 +71,8 @@ public sealed class MatchActor
         TimeSpan turnTimeout,
         TimeSpan mulliganTimeout,
         TimeSpan grace,
-        ILogger logger)
+        ILogger logger,
+        IMatchJournal journal)
     {
         Id = id;
         Mode = mode;
@@ -81,6 +84,7 @@ public sealed class MatchActor
         _mulliganTimeout = mulliganTimeout;
         _grace = grace;
         _logger = logger;
+        _journal = journal;
         _rules = GodwovenRulesSession.Open(seed, roundLimit);
     }
 
@@ -93,6 +97,13 @@ public sealed class MatchActor
     public bool Finished => _finished;
     public Task Ended => _ended.Task;
     public string Outcome { get; private set; } = "ongoing";
+    public string? WinnerSeat { get; private set; }
+    public string EndReason { get; private set; } = "";
+    public int GloryA { get; private set; }
+    public int GloryB { get; private set; }
+    public string Catalog => _rules.Catalog;
+    public string FactionA => _rules.FactionA;
+    public string FactionB => _rules.FactionB;
 
     public string SeatOf(string playerId) =>
         playerId == PlayerA ? "a" : playerId == PlayerB ? "b" : throw new InvalidOperationException("Player is not in this match.");
@@ -224,6 +235,10 @@ public sealed class MatchActor
         {
             _finished = true;
             Outcome = step.Snapshot.Outcome;
+            WinnerSeat = step.Snapshot.WinnerSeat;
+            EndReason = step.Snapshot.Reason;
+            GloryA = step.Snapshot.GloryA;
+            GloryB = step.Snapshot.GloryB;
             _clock?.Cancel();
             _graceA?.Cancel();
             _graceB?.Cancel();
@@ -289,6 +304,10 @@ public sealed class MatchActor
     {
         item.Seq = ++_seq;
         _log.Add(item);
+        if (item is PublicItem pub)
+            _journal.Append(new StoredEvent(Id, item.Seq, pub.Type, pub.Payload.ToJsonString(), DateTimeOffset.UtcNow));
+        else if (item is ViewItem { Started: true })
+            _journal.Append(new StoredEvent(Id, item.Seq, Msg.MatchStarted, OpeningAudit().ToJsonString(), DateTimeOffset.UtcNow));
         foreach (var (_, sub) in _subs)
             sub.Sink.TryWrite(Render(item, sub.Seat));
     }
@@ -340,6 +359,17 @@ public sealed class MatchActor
         };
         return view;
     }
+
+    JsonObject OpeningAudit() => new()
+    {
+        ["catalog"] = _rules.Catalog,
+        ["factionA"] = _rules.FactionA,
+        ["factionB"] = _rules.FactionB,
+        ["mode"] = Mode,
+        ["openingSeat"] = _rules.OpeningSeat,
+        ["playerA"] = new JsonObject { ["playerId"] = PlayerA, ["displayName"] = NameA },
+        ["playerB"] = new JsonObject { ["playerId"] = PlayerB, ["displayName"] = NameB }
+    };
 
     static JsonObject View(RulesSnapshot snap, string seat)
     {

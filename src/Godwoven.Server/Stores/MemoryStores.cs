@@ -11,14 +11,14 @@ public sealed class PlayerRecord
 }
 
 /// <summary>
-/// Player profiles. An in-memory map today; a Redis (or SQL) implementation can replace it
-/// without changing matchmaking. Ratings reset when the process restarts.
+/// Player profiles and ranked ratings. The in-memory implementation is for tests.
+/// PostgreSQL is the implementation that outlives the process.
 /// </summary>
 public interface IPlayerRepository
 {
-    PlayerRecord GetOrCreate(TokenIdentity identity);
-    PlayerRecord? Find(string playerId);
-    void UpdateRating(string playerId, int rating);
+    Task<PlayerRecord> GetOrCreateAsync(TokenIdentity identity, CancellationToken cancellationToken = default);
+    Task<PlayerRecord?> FindAsync(string playerId, CancellationToken cancellationToken = default);
+    Task UpdateRatingAsync(string playerId, int rating, CancellationToken cancellationToken = default);
 }
 
 public sealed class InMemoryPlayerRepository : IPlayerRepository
@@ -29,14 +29,14 @@ public sealed class InMemoryPlayerRepository : IPlayerRepository
 
     public InMemoryPlayerRepository(IClock clock) => _clock = clock;
 
-    public PlayerRecord GetOrCreate(TokenIdentity identity)
+    public Task<PlayerRecord> GetOrCreateAsync(TokenIdentity identity, CancellationToken cancellationToken = default)
     {
         lock (_gate)
         {
             if (_players.TryGetValue(identity.PlayerId, out var existing))
             {
                 existing.DisplayName = identity.DisplayName;
-                return existing;
+                return Task.FromResult(existing);
             }
             var created = new PlayerRecord
             {
@@ -45,21 +45,22 @@ public sealed class InMemoryPlayerRepository : IPlayerRepository
                 CreatedAt = _clock.UtcNow
             };
             _players[created.Id] = created;
-            return created;
+            return Task.FromResult(created);
         }
     }
 
-    public PlayerRecord? Find(string playerId)
+    public Task<PlayerRecord?> FindAsync(string playerId, CancellationToken cancellationToken = default)
     {
-        lock (_gate) return _players.TryGetValue(playerId, out var player) ? player : null;
+        lock (_gate) return Task.FromResult(_players.TryGetValue(playerId, out var player) ? player : null);
     }
 
-    public void UpdateRating(string playerId, int rating)
+    public Task UpdateRatingAsync(string playerId, int rating, CancellationToken cancellationToken = default)
     {
         lock (_gate)
         {
             if (_players.TryGetValue(playerId, out var player)) player.Rating = rating;
         }
+        return Task.CompletedTask;
     }
 }
 

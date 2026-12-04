@@ -86,7 +86,7 @@ public static class PlayPolicy
 
 public static class ScriptedSeat
 {
-    public static async Task PlayUntilOver(GodwovenClient client, CancellationToken cancellationToken)
+    public static async Task PlayUntilOver(GodwovenClient client, CancellationToken cancellationToken, TimeSpan? commandTimeout = null)
     {
         await foreach (var envelope in client.Events.ReadAllAsync(cancellationToken))
         {
@@ -94,9 +94,9 @@ public static class ScriptedSeat
             if (envelope.Type != Msg.MatchPrompt || envelope.Payload == null) continue;
             var choice = PlayPolicy.Choose(envelope.Payload);
             if (choice == null) continue;
-            var result = await client.CommandAsync(choice.Type, choice.Payload, cancellationToken);
+            var result = await client.CommandAsync(choice.Type, choice.Payload, cancellationToken, commandTimeout);
             if (result.Kind == "error" && JsonRead.Bool(envelope.Payload, "canPass"))
-                await client.CommandAsync(Msg.MatchPass, new JsonObject(), cancellationToken);
+                await client.CommandAsync(Msg.MatchPass, new JsonObject(), cancellationToken, commandTimeout);
         }
     }
 }

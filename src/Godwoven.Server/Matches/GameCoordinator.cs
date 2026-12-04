@@ -5,6 +5,7 @@ using Godwoven.Server.Auth;
 using Godwoven.Server.Matchmaking;
 using Godwoven.Server.Observability;
 using Godwoven.Server.Rooms;
+using Godwoven.Persistence;
 using Godwoven.Server.Stores;
 using Microsoft.Extensions.Options;
 using System.Text.Json.Nodes;
@@ -13,7 +14,7 @@ namespace Godwoven.Server.Matches;
 
 public interface IGameCoordinator
 {
-    PlayerRecord Authenticate(TokenIdentity identity);
+    Task<PlayerRecord> AuthenticateAsync(TokenIdentity identity, CancellationToken cancellationToken = default);
     JsonObject Welcome(string playerId);
     Task<Envelope> CommandAsync(PlayerRecord player, string type, string id, JsonNode? payload, ChannelWriter<Envelope> sink, CancellationToken ct);
     Task DisconnectedAsync(string playerId);
@@ -33,6 +34,7 @@ public sealed class GameCoordinator : IGameCoordinator
     }
 
     readonly IPlayerRepository _players;
+    readonly IMatchJournal _journal;
     readonly IMatchmaker _matchmaker;
     readonly IRoomBook _rooms;
     readonly ServerOptions _options;
@@ -46,6 +48,7 @@ public sealed class GameCoordinator : IGameCoordinator
 
     public GameCoordinator(
         IPlayerRepository players,
+        IMatchJournal journal,
         IMatchmaker matchmaker,
         IRoomBook rooms,
         IOptions<ServerOptions> options,
@@ -54,6 +57,7 @@ public sealed class GameCoordinator : IGameCoordinator
         ILogger<GameCoordinator> logger)
     {
         _players = players;
+        _journal = journal;
         _matchmaker = matchmaker;
         _rooms = rooms;
         _options = options.Value;
@@ -62,7 +66,16 @@ public sealed class GameCoordinator : IGameCoordinator
         _logger = logger;
     }
 
-    public PlayerRecord Authenticate(TokenIdentity identity) => _players.GetOrCreate(identity);
+    public async Task<PlayerRecord> AuthenticateAsync(TokenIdentity identity, CancellationToken cancellationToken = default)
+    {
+        var player = await _players.GetOrCreateAsync(identity, cancellationToken);
+        lock (_gate)
+        {
+            if (_presence.TryGetValue(player.Id, out var presence)) presence.Player = player;
+            else _presence[player.Id] = new Presence { Player = player };
+        }
+        return player;
+    }
 
     public JsonObject Welcome(string playerId)
     {
@@ -354,7 +367,13 @@ public sealed class GameCoordinator : IGameCoordinator
             TimeSpan.FromSeconds(_options.TurnTimeoutSeconds),
             TimeSpan.FromSeconds(_options.MulliganTimeoutSeconds),
             TimeSpan.FromSeconds(_options.DisconnectGraceSeconds),
-            _logger);
+            _logger, _journal);
+        _journal.Begin(new StoredMatch(
+            id, mode,
+            first.Id, first.DisplayName, first.Rating,
+            second.Id, second.DisplayName, second.Rating,
+            actor.Catalog, actor.FactionA, actor.FactionB,
+            _clock.UtcNow));
         lock (_gate)
         {
             _matches[id] = actor;
@@ -408,7 +427,7 @@ public sealed class GameCoordinator : IGameCoordinator
     async Task ObserveEnd(MatchActor actor)
     {
         await actor.Ended;
-        RememberResult(actor);
+        await RememberResult(actor);
         _metrics.MatchClosed();
         var retention = TimeSpan.FromSeconds(Math.Max(1, _options.MatchRetentionSeconds));
         await Task.Delay(retention);
@@ -420,15 +439,31 @@ public sealed class GameCoordinator : IGameCoordinator
         }
     }
 
-    void RememberResult(MatchActor actor)
+    async Task RememberResult(MatchActor actor)
     {
-        if (actor.Mode != "ranked") return;
-        var left = _players.Find(actor.PlayerA);
-        var right = _players.Find(actor.PlayerB);
-        if (left == null || right == null) return;
-        var (nextLeft, nextRight) = Elo.Apply(left.Rating, right.Rating, actor.Outcome);
-        _players.UpdateRating(actor.PlayerA, nextLeft);
-        _players.UpdateRating(actor.PlayerB, nextRight);
+        int? afterA = null;
+        int? afterB = null;
+        if (actor.Mode == "ranked")
+        {
+            var left = await _players.FindAsync(actor.PlayerA);
+            var right = await _players.FindAsync(actor.PlayerB);
+            if (left != null && right != null)
+            {
+                var (nextLeft, nextRight) = Elo.Apply(left.Rating, right.Rating, actor.Outcome);
+                await _players.UpdateRatingAsync(actor.PlayerA, nextLeft);
+                await _players.UpdateRatingAsync(actor.PlayerB, nextRight);
+                afterA = nextLeft;
+                afterB = nextRight;
+                lock (_gate)
+                {
+                    if (_presence.TryGetValue(actor.PlayerA, out var seatA)) seatA.Player.Rating = nextLeft;
+                    if (_presence.TryGetValue(actor.PlayerB, out var seatB)) seatB.Player.Rating = nextRight;
+                }
+            }
+        }
+        _journal.Complete(new StoredResult(
+            actor.Id, actor.Outcome, actor.WinnerSeat, actor.EndReason,
+            actor.GloryA, actor.GloryB, afterA, afterB, _clock.UtcNow));
     }
 
     void Bind(string playerId, ChannelWriter<Envelope> sink)
@@ -443,9 +478,7 @@ public sealed class GameCoordinator : IGameCoordinator
     {
         if (!_presence.TryGetValue(playerId, out var presence))
         {
-            var player = _players.Find(playerId) ?? throw new InvalidOperationException("Unknown player.");
-            presence = new Presence { Player = player };
-            _presence[playerId] = presence;
+            throw new InvalidOperationException("Unknown player.");
         }
         return presence;
     }

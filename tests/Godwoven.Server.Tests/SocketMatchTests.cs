@@ -4,6 +4,8 @@ using Godwoven.Client;
 using Godwoven.Protocol;
 using Godwoven.Server;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace Godwoven.Server.Tests;
 
@@ -11,6 +13,7 @@ public class GodwovenApp : WebApplicationFactory<Program>
 {
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
+        builder.UseSetting("Database:Disable", "true");
         builder.UseSetting("Auth:SigningKey", AuthOptions.DevSigningKey);
         builder.UseSetting("Server:TurnTimeoutSeconds", "0");
         builder.UseSetting("Server:MulliganTimeoutSeconds", "0");
@@ -40,6 +43,7 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
         Assert.True(health.IsSuccessStatusCode);
         Assert.True(ready.IsSuccessStatusCode);
         Assert.Contains("godwoven_connections", metrics);
+        Assert.Equal(0, _app.Services.GetRequiredService<IOptions<ServerOptions>>().Value.ShutdownDrainSeconds);
     }
 
     [Fact]

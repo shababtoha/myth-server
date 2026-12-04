@@ -3,6 +3,7 @@ WORKDIR /src
 COPY Directory.Build.props ./
 COPY src/Godwoven.Protocol/ src/Godwoven.Protocol/
 COPY src/Godwoven.Rules/ src/Godwoven.Rules/
+COPY src/Godwoven.Persistence/ src/Godwoven.Persistence/
 COPY src/Godwoven.Server/ src/Godwoven.Server/
 COPY vendor/godwoven/ vendor/godwoven/
 RUN dotnet publish src/Godwoven.Server/Godwoven.Server.csproj -c Release -o /app

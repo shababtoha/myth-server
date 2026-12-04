@@ -14,9 +14,9 @@ for (var i = 0; i < args.Length; i++)
             godwoven --url http://localhost:8080 --mode casual|ranked|friend
 
             Opens two guest sockets against a local server, queues them (or sits them in a
-            friend room), and plays the starter Roman deck until the match ends.
+            friend room), and plays the battle catalog until the match ends.
             """);
-        return;
+        return 0;
     }
 }
 
@@ -57,6 +57,10 @@ var playA = ScriptedSeat.PlayUntilOver(seatA, cts.Token);
 var playB = ScriptedSeat.PlayUntilOver(seatB, cts.Token);
 await Task.WhenAll(playA, playB);
 var over = seatA.History.LastOrDefault(item => item.Type == Msg.GameOver);
-Console.WriteLine(over == null
-    ? "The match ended without a game-over event."
-    : $"Game over. Outcome {JsonRead.String(over.Payload, "outcome")}, winner {JsonRead.String(over.Payload, "winnerSeat") ?? "none"}, reason {JsonRead.String(over.Payload, "reason")}.");
+if (over == null)
+{
+    Console.Error.WriteLine("The match ended without a game-over event.");
+    return 1;
+}
+Console.WriteLine($"Game over. Outcome {JsonRead.String(over.Payload, "outcome")}, winner {JsonRead.String(over.Payload, "winnerSeat") ?? "none"}, reason {JsonRead.String(over.Payload, "reason")}.");
+return 0;

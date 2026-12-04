@@ -8,3 +8,4 @@ TestResults/
 artifacts/
 *.log
 .DS_Store
+.env

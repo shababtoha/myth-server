@@ -3,6 +3,5 @@
 **/obj
 **/TestResults
 **/*.user
-tools/
 tests/
 docs/

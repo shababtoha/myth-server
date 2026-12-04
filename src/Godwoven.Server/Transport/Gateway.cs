@@ -6,6 +6,7 @@ using Godwoven.Protocol;
 using Codec = Godwoven.Protocol.Protocol;
 using Godwoven.Server.Auth;
 using Godwoven.Server.Matches;
+using Godwoven.Server.Stores;
 using Godwoven.Server.Observability;
 using Microsoft.Extensions.Options;
 using System.Text.Json.Nodes;
@@ -142,22 +143,21 @@ public sealed class GameGateway
         var seen = new Dictionary<string, Envelope>(StringComparer.Ordinal);
         var order = new Queue<string>();
         var activity = new LastSeen(_clock);
+        PlayerRecord? player = null;
         string? playerId = null;
-        var displayName = "Wanderer";
         using var hello = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Max(1, _options.HelloTimeoutSeconds)));
         var heart = Heartbeat(outbound, activity, cancellationToken);
 
         if (!string.IsNullOrWhiteSpace(presentedToken))
         {
-            var accepted = await Accept(presentedToken, connectionId, outbound, cancellationToken);
-            if (accepted == null)
+            player = await Accept(presentedToken, connectionId, outbound, cancellationToken);
+            if (player == null)
             {
                 outbound.TryWrite(Envelope.Error(null, Err.Unauthorized, "That token is not valid."));
                 outbound.TryWrite(Envelope.Event(Msg.SessionBye, new JsonObject { ["reason"] = "unauthorized" }));
                 return;
             }
-            playerId = accepted.Value.Id;
-            displayName = accepted.Value.Name;
+            playerId = player.Id;
             rememberPlayer(playerId);
             outbound.TryWrite(Envelope.Event(Msg.SessionWelcome, _coordinator.Welcome(playerId)));
         }
@@ -234,13 +234,12 @@ public sealed class GameGateway
                         response = Envelope.Error(envelope.Id, Err.Unauthorized, "Send session.hello first.");
                     else
                     {
-                        var accepted = await Accept(JsonRead.String(envelope.Payload, "token"), connectionId, outbound, cancellationToken);
-                        if (accepted == null)
+                        player = await Accept(JsonRead.String(envelope.Payload, "token"), connectionId, outbound, cancellationToken);
+                        if (player == null)
                             response = Envelope.Error(envelope.Id, Err.Unauthorized, "That token is not valid.");
                         else
                         {
-                            playerId = accepted.Value.Id;
-                            displayName = accepted.Value.Name;
+                            playerId = player.Id;
                             rememberPlayer(playerId);
                             response = Envelope.Result(envelope.Id, Msg.SessionWelcome, _coordinator.Welcome(playerId));
                         }
@@ -248,8 +247,7 @@ public sealed class GameGateway
                 }
                 else
                 {
-                    var player = _coordinator.Authenticate(new TokenIdentity(playerId, displayName));
-                    response = await _coordinator.CommandAsync(player, envelope.Type, envelope.Id, envelope.Payload, outbound, cancellationToken);
+                    response = await _coordinator.CommandAsync(player!, envelope.Type, envelope.Id, envelope.Payload, outbound, cancellationToken);
                 }
 
                 Remember(seen, order, envelope.Id, response);
@@ -268,16 +266,16 @@ public sealed class GameGateway
         }
     }
 
-    async Task<(string Id, string Name)?> Accept(string? token, string connectionId, ChannelWriter<Envelope> outbound, CancellationToken ct)
+    async Task<PlayerRecord?> Accept(string? token, string connectionId, ChannelWriter<Envelope> outbound, CancellationToken ct)
     {
         var identity = _tokens.Validate(token ?? "");
         if (identity == null) return null;
-        var player = _coordinator.Authenticate(identity);
+        var player = await _coordinator.AuthenticateAsync(identity, ct);
         _sessions.Replace(player.Id, connectionId, () =>
             outbound.TryWrite(Envelope.Event(Msg.SessionBye, new JsonObject { ["reason"] = "replaced" })));
         await _coordinator.RebindAsync(player.Id, outbound, ct);
         _logger.LogInformation("Player {PlayerId} connected", player.Id);
-        return (player.Id, player.DisplayName);
+        return player;
     }
 
     static void Remember(Dictionary<string, Envelope> seen, Queue<string> order, string id, Envelope response)
