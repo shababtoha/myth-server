@@ -221,9 +221,11 @@ Lanes are the two rows the rules engine already uses. Protocol lane `offense` is
 
 Act only when `awaitingYou` is true. During mulligan both seats are awaiting. Afterwards exactly one seat is prompted.
 
-The opening catalog for this server build is `starter-roman-v1`: Legionary (`RM01`), Velites (`RM02`), Standard Bearer (`RM03`), Aeneas (`RO10`, offense Escort, defense Pious Guard), Horatius (`RH11`, offense Pilum, defense Bridge). Both seats receive that pool. The deck is empty because the engine's zero-size opening hand deals the whole pool, so a mulligan that names cards is rejected. Send `"cardIds": []`.
+The opening catalog is `battle-catalog`, the same Unity battle library the client uses (`BattleCardCatalog`). Each seat receives one faction's cards. The opening hand is 10, or the whole faction when it is smaller, and the rest stay in the deck, so a mulligan may name cards that are actually in your hand. An empty `cardIds` array keeps the hand.
 
-The match seed is not in any payload. With a known catalog it would reveal the deck order once decks are shuffled.
+Grain Farmer (`GR05`), King Agamemnon (`GR08`), Loki (`NO17`), and Legionary (`RO01`) are not in the deck. A card whose ability the headless rules cannot build is left out as well and named in the server log. Egyptian cards are not part of the battle catalog.
+
+The match seed is not in any payload. With a known catalog it would reveal the deck order and the faction pair.
 
 ## Match commands
 
@@ -231,7 +233,7 @@ Send these only while `awaitingYou` is true, unless noted.
 
 | Type | Payload | Use |
 | --- | --- | --- |
-| `match.mulligan` | `{ "cardIds": ["RM01"] }` | Up to 4 distinct cards from your hand. Both seats must mulligan before play. The starter deck must send `[]`. |
+| `match.mulligan` | `{ "cardIds": ["GR01"] }` | Up to 4 distinct cards from your hand. Both seats must mulligan before play. `[]` keeps the hand. |
 | `match.play` | `{ "cardId", "lane", "index" }` | Play that card. `lane` is `offense` or `defense`. |
 | `match.target` | `{ "unitId" }` | Choose a legal target for a strike, support ability, banish, flood mark, or death choice. |
 | `match.finish` | `{}` | Finish a support or banish that allows stopping. Escort needs this after its target. Strikes complete themselves. |
@@ -251,7 +253,9 @@ An accepted result is `{ "accepted": true }` plus `matchId`. The events that fol
 
 ```json
 {
-  "catalog": "starter-roman-v1",
+  "catalog": "battle-catalog",
+  "yourFaction": "GREEK",
+  "opponentFaction": "NORSE",
   "mode": "casual",
   "slotsPerLane": 4,
   "lanes": [
@@ -335,4 +339,4 @@ CORS allows any origin so a local Unity editor can call the guest endpoint. Put 
 - Reconnect: store the last applied `seq`, open a new socket with the same token, `session.resume` with that `afterSeq`, and dedupe.
 - Show `payload.message` from errors. Do not infer a new board from a rejected command.
 
-The server's starter catalog is a legal Roman slice of the real ability classes, including Aeneas's Escort. A later catalog can load the client's card definitions through the same `CardRules` types without a protocol change. Collection, chests, and the meta profile stay on the client until a separate service exists.
+The server loads the client's authored card assets into the same `CardRules` types. Collection, chests, and the meta profile stay on the client until a separate service exists. The message names and envelopes live in `Godwoven.Protocol`, which has no ASP.NET dependency, so that contract can move into a shared library without the host.

@@ -6,6 +6,7 @@ using Godwoven.Server.Matches;
 using Godwoven.Server.Matchmaking;
 using Godwoven.Server.Observability;
 using Godwoven.Server.Rooms;
+using Godwoven.Server.Rules;
 using Godwoven.Server.Stores;
 using Godwoven.Server.Transport;
 using Microsoft.Extensions.Options;
@@ -31,6 +32,11 @@ var app = builder.Build();
 var auth = app.Services.GetRequiredService<IOptions<AuthOptions>>().Value;
 if (auth.SigningKey == AuthOptions.DevSigningKey)
     app.Logger.LogWarning("Auth:SigningKey is the development key. Set Auth__SigningKey before this process is reachable beyond your machine.");
+var battle = BattleLibrary.Current;
+app.Logger.LogInformation("Battle catalog {Catalog}: {Factions} factions, {Cards} cards, {Omitted} omitted.",
+    BattleLibrary.Id, battle.Factions.Count, battle.Factions.Sum(faction => faction.Deck.Count), battle.Omitted.Count);
+foreach (var omitted in battle.Omitted)
+    app.Logger.LogInformation("Battle catalog omitted {CardId} {Name}: {Reason}", omitted.CardId, omitted.Name, omitted.Reason);
 
 app.UseCors();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });

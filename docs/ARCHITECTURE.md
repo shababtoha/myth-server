@@ -19,9 +19,9 @@ GodwovenRulesSession ── the vendored BoardState
 | Project | Role |
 | --- | --- |
 | `src/Godwoven.Rules` | Compiles the vendored client engine. |
-| `src/Godwoven.Protocol` | Envelope, message names, error codes. Shared with the CLI and tests. |
-| `src/Godwoven.Server` | Host, auth, stores, matchmaking, rooms, actors, gateway. |
-| `src/Godwoven.Client` | WebSocket client plus a scripted seat for the starter deck. |
+| `src/Godwoven.Protocol` | Envelope, message names, error codes. No ASP.NET. Shared with the CLI and tests, and the piece that can move into myth-shared. |
+| `src/Godwoven.Server` | Host, auth, stores, matchmaking, rooms, actors, gateway, battle-catalog loader. |
+| `src/Godwoven.Client` | WebSocket client plus a scripted seat for the battle catalog. |
 | `tools/Godwoven.Cli` | Two local guests that play a match. |
 | `tests/Godwoven.Server.Tests` | Unit tests and in-process WebSocket matches. |
 
@@ -29,11 +29,9 @@ GodwovenRulesSession ── the vendored BoardState
 
 The client repo (`shababtoha/myth`, Unity `6000.6.5f1`) keeps the match rules as plain C# under `Assets/Godwoven/Runtime`. Its `dotnet test` project already compiles that folder, minus presentation files, with tiny Unity stubs and no editor. This server vendors that same slice at `vendor/godwoven`, pinned in `vendor/godwoven/PIN` to myth commit `fe8c584b1a0aa620d26e425a1716a4c7ab7d1ebd`.
 
-A git submodule would have required CI to hold a token for the private Unity repo and would have checked out art. There is no published package. Vendoring the headless slice keeps `dotnet test` and the Docker build self-contained. `scripts/sync-rules.ps1` (and `sync-rules.sh`) copies a newer myth checkout using the client's own compile-remove list and rewrites `PIN`.
+A git submodule of myth would have required CI to hold a token for the private Unity repo and would have checked out art. There is no published package. Vendoring the headless slice keeps `dotnet test` and the Docker build self-contained. `scripts/sync-rules.ps1` (and `sync-rules.sh`) copies a newer myth checkout using the client's own compile-remove list, copies the battle catalog and card assets, and rewrites `PIN`. The rules sources and the protocol contracts are the pieces intended to move into myth-shared (`netstandard2.1`, no UnityEngine) and come back as a submodule plus a `ProjectReference`. That move is not done here. `Godwoven.Protocol` stays free of ASP.NET so the contracts can leave as one assembly.
 
-`GodwovenRulesSession` is the only type that calls `BoardState`. The match actor depends on the snapshot and the fact list, not on engine fields. Replacing the starter catalog means building `CardRules` lists; the wire format does not change.
-
-The starter catalog (`starter-roman-v1`) is five Roman cards, including Aeneas's Escort, built with the engine's ability classes. Authored Unity card assets are not in this repo. The meta systems (collection, chests) stay client-side.
+`GodwovenRulesSession` is the only type that calls `BoardState`. The match actor depends on the snapshot and the fact list, not on engine fields. `BattleLibrary` reads `vendor/godwoven/content` (the Unity `BattleCardCatalog` plus `Cards/**/*.asset`) and builds one `CardRules` list per faction. Each match gives the two seats two of those factions, with an opening hand of 10. Grain Farmer, King Agamemnon, Loki, and Legionary stay out, matching the client. A card whose `CreateRules()` throws is omitted and logged, and its ability is not invented. The meta systems (collection, chests) stay client-side.
 
 Seats: engine "player" is protocol seat `a`, engine "opponent" is seat `b`. The actor calls `BeginOpponentTurn` only inside the rules session, before it builds a snapshot, so a view already shows the seat that may act.
 

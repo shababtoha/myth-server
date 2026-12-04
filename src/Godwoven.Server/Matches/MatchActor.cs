@@ -319,6 +319,8 @@ public sealed class MatchActor
     {
         var view = View(snap, seat);
         view["catalog"] = _rules.Catalog;
+        view["yourFaction"] = seat == "a" ? _rules.FactionA : _rules.FactionB;
+        view["opponentFaction"] = seat == "a" ? _rules.FactionB : _rules.FactionA;
         view["mode"] = Mode;
         view["slotsPerLane"] = 4;
         var lanes = new JsonArray

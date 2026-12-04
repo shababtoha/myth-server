@@ -55,7 +55,7 @@ dotnet run --project tools/Godwoven.Cli -- --url http://localhost:8080 --mode ra
 dotnet run --project tools/Godwoven.Cli -- --url http://localhost:8080 --mode friend
 ```
 
-The CLI logs in two guests, queues them or seats them in a private room, and plays the starter Roman deck until `match.game_over`.
+The CLI logs in two guests, queues them or seats them in a private room, and plays the battle catalog until `match.game_over`.
 
 ## Tests
 

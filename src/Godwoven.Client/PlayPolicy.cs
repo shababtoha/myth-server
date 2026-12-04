@@ -4,8 +4,8 @@ using Godwoven.Protocol;
 namespace Godwoven.Client;
 
 /// <summary>
-/// A deterministic seat for the starter Roman deck. It mulligans nothing, strikes when an enemy
-/// shares the offense lane, escorts Aeneas's ally across, and otherwise develops or passes.
+/// A deterministic seat for the battle catalog. It mulligans nothing, plays the cheapest legal
+/// card, answers target and resurrect prompts, and otherwise passes.
 /// </summary>
 public static class PlayPolicy
 {
@@ -32,7 +32,9 @@ public static class PlayPolicy
             case "discard":
                 return Envelope.Command(Msg.MatchDiscard, new JsonObject { ["index"] = 0 });
             case "resurrect":
-                if (JsonRead.Bool(view, "canPass")) return Envelope.Command(Msg.MatchPass, new JsonObject());
+                var revived = FirstTarget(view);
+                if (revived != 0)
+                    return Envelope.Command(Msg.MatchResurrect, new JsonObject { ["unitId"] = revived, ["lane"] = "offense", ["index"] = 0 });
                 break;
             case "ready":
                 var play = ChoosePlay(view);
@@ -48,46 +50,32 @@ public static class PlayPolicy
     static Envelope? ChoosePlay(JsonNode view)
     {
         if (view["yourHand"] is not JsonArray hand) return null;
-        var enemyOffense = Occupied(view, "offense", yours: false);
-        var allyOffense = Occupied(view, "offense", yours: true);
-        JsonNode? aeneas = null;
-        JsonNode? striker = null;
-        JsonNode? mortal = null;
+        JsonNode? offense = null;
         JsonNode? defense = null;
+        var offenseCost = int.MaxValue;
+        var defenseCost = int.MaxValue;
         foreach (var card in hand)
         {
             if (card == null) continue;
-            var id = JsonRead.String(card, "cardId") ?? "";
-            if (id == "RO10" && JsonRead.Bool(card, "offenseLegal")) aeneas = card;
-            if (id != "RO10" && JsonRead.Bool(card, "offenseLegal") && striker == null) striker = card;
-            if (id.StartsWith("RM", StringComparison.Ordinal) && JsonRead.Bool(card, "offenseLegal") && mortal == null) mortal = card;
-            if (JsonRead.Bool(card, "defenseLegal") && defense == null) defense = card;
+            var cost = JsonRead.Int(card, "energy");
+            if (JsonRead.Bool(card, "offenseLegal") && cost < offenseCost)
+            {
+                offense = card;
+                offenseCost = cost;
+            }
+            if (JsonRead.Bool(card, "defenseLegal") && cost < defenseCost)
+            {
+                defense = card;
+                defenseCost = cost;
+            }
         }
-        if (aeneas != null && allyOffense)
-            return Play(JsonRead.String(aeneas, "cardId")!, "offense");
-        if (striker != null && enemyOffense)
-            return Play(JsonRead.String(striker, "cardId")!, "offense");
-        if (mortal != null && !enemyOffense)
-            return Play(JsonRead.String(mortal, "cardId")!, "offense");
-        if (defense != null)
-            return Play(JsonRead.String(defense, "cardId")!, "defense");
+        if (offense != null) return Play(JsonRead.String(offense, "cardId")!, "offense");
+        if (defense != null) return Play(JsonRead.String(defense, "cardId")!, "defense");
         return null;
     }
 
     static Envelope Play(string cardId, string lane) =>
         Envelope.Command(Msg.MatchPlay, new JsonObject { ["cardId"] = cardId, ["lane"] = lane, ["index"] = 0 });
-
-    static bool Occupied(JsonNode view, string lane, bool yours)
-    {
-        if (view["units"] is not JsonArray units) return false;
-        foreach (var unit in units)
-        {
-            if (unit == null) continue;
-            if (JsonRead.String(unit, "lane") == lane && JsonRead.Bool(unit, "yours") == yours && JsonRead.Int(unit, "power") > 0)
-                return true;
-        }
-        return false;
-    }
 
     static int FirstTarget(JsonNode view)
     {

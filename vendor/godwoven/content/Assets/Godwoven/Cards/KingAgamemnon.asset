@@ -1,0 +1,78 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 52819eddc459a544fa27160c1db6f169, type: 3}
+  m_Name: KingAgamemnon
+  m_EditorClassIdentifier: Assembly-CSharp::Godwoven.CardDefinition
+  cardId: GR08
+  displayName: KING AGAMEMNON
+  subtitle: MUSTER THE HOST
+  faction: GREEK
+  tier: COMMON HUMAN
+  classTag: Human
+  artwork: {fileID: 21300000, guid: d8f6671b09476a64fb2c174be873932a, type: 3}
+  artworkCrop:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 1
+    height: 1
+  cardLevel: 1
+  borderStyle: {fileID: 11400000, guid: 3f452d758a9b488899d9ddd2bf3feb8b, type: 2}
+  motionProfile: {fileID: 11400000, guid: c738effc2f044a889b4c79cc138b90e3, type: 2}
+  energyCost: 4
+  basePower: 3
+  lightningImmune: 0
+  lightningResistance: 0
+  waterResistance: 0
+  passiveKind: 1
+  passiveText: 'Mustered Host: At round end, with two other allied Greek Humans locally, Boost self by 1. Maximum +2 per physical copy per match.'
+  abilityText: Rally Greek Humans, or protect a companion holding the standard.
+  offense:
+    displayName: Rally the Expedition
+    rulesText: Boost each of up to two different other allied Greek Humans in this lane by 1.
+    effect: 15
+    targetScope: 1
+    targetClass: 1
+    minTargets: 0
+    maxTargets: 2
+    targetsOtherAllies: 1
+    requiresDistinctTargets: 1
+    damageType: 0
+    amount: 1
+    secondaryAmount: 0
+    bonusThreshold: 0
+    bonusAmount: 0
+    duration: 0
+    destinationScope: 0
+    resetStatusesOnRevival: 0
+    triggerOnPlayOnRevival: 0
+    resurrectionsPerCopy: 0
+  support:
+    displayName: Guard the Standard
+    rulesText: Give Ward and Anchor to up to one other allied Human in this lane. Anchor lasts through the end of next round; Ward lasts until consumed.
+    effect: 16
+    targetScope: 1
+    targetClass: 1
+    minTargets: 0
+    maxTargets: 1
+    targetsOtherAllies: 1
+    requiresDistinctTargets: 1
+    damageType: 0
+    amount: 0
+    secondaryAmount: 0
+    bonusThreshold: 0
+    bonusAmount: 0
+    duration: 2
+    destinationScope: 0
+    resetStatusesOnRevival: 0
+    triggerOnPlayOnRevival: 0
+    resurrectionsPerCopy: 0

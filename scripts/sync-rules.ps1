@@ -34,6 +34,25 @@ Get-ChildItem (Join-Path $Myth "Assets\Godwoven\Runtime") -Filter *.cs | Sort-Ob
 }
 Get-ChildItem $stubDest -Filter *.cs | Remove-Item
 Copy-Item (Join-Path $Stubs "*.cs") $stubDest
+Copy-Item (Join-Path $Myth "Assets\Godwoven\Scripts\UI\Battle\BattleCardCatalog.cs") (Join-Path $Root "vendor\godwoven\BattleCardCatalog.cs")
+$content = Join-Path $Root "vendor\godwoven\content\Assets\Godwoven"
+if (Test-Path (Join-Path $Root "vendor\godwoven\content")) {
+    Remove-Item (Join-Path $Root "vendor\godwoven\content") -Recurse -Force
+}
+$battleDest = Join-Path $content "Resources\Battle"
+$cardsDest = Join-Path $content "Cards"
+New-Item -ItemType Directory -Force -Path $battleDest, $cardsDest | Out-Null
+Copy-Item (Join-Path $Myth "Assets\Godwoven\Resources\Battle\BattleCardCatalog.asset") $battleDest
+$catalogMeta = Join-Path $Myth "Assets\Godwoven\Resources\Battle\BattleCardCatalog.asset.meta"
+if (Test-Path $catalogMeta) { Copy-Item $catalogMeta $battleDest }
+Get-ChildItem (Join-Path $Myth "Assets\Godwoven\Cards") -Recurse -File | Where-Object {
+    $_.Name -like "*.asset" -or $_.Name -like "*.asset.meta"
+} | ForEach-Object {
+    $rel = $_.FullName.Substring((Join-Path $Myth "Assets\Godwoven\Cards").Length).TrimStart('\', '/')
+    $target = Join-Path $cardsDest $rel
+    New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+    Copy-Item $_.FullName $target
+}
 $commit = (git -C $Myth rev-parse HEAD).Trim()
 $branch = (git -C $Myth rev-parse --abbrev-ref HEAD).Trim()
 @(
@@ -41,4 +60,5 @@ $branch = (git -C $Myth rev-parse --abbrev-ref HEAD).Trim()
     "branch=$branch"
     "commit=$commit"
 ) | Set-Content (Join-Path $Root "vendor\godwoven\PIN") -Encoding ascii
-Write-Host "Vendored $copied rules files from $commit ($branch)."
+$cards = (Get-ChildItem $cardsDest -Recurse -Filter *.asset).Count
+Write-Host "Vendored $copied rules files and $cards card assets from $commit ($branch)."

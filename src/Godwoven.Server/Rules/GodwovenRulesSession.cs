@@ -98,27 +98,45 @@ public sealed class GodwovenRulesSession
     string? _winner;
     string _reason = "";
 
-    GodwovenRulesSession(Godwoven.BoardState state, Random random, string openingSeat)
+    GodwovenRulesSession(Godwoven.BoardState state, Random random, string openingSeat, string factionA, string factionB)
     {
         _state = state;
         _random = random;
         OpeningSeat = openingSeat;
+        FactionA = factionA;
+        FactionB = factionB;
     }
 
     public string OpeningSeat { get; }
-    public string Catalog => StarterCatalog.Id;
+    public string Catalog => BattleLibrary.Id;
+    public string FactionA { get; }
+    public string FactionB { get; }
 
     public static GodwovenRulesSession Open(int seed, int roundLimit)
     {
+        var library = BattleLibrary.Current;
+        var count = library.Factions.Count;
+        var factionA = library.Factions[Index(seed, count, 0)];
+        var factionB = library.Factions[Index(seed, count, 1)];
+        if (count > 1 && factionA.Id == factionB.Id)
+            factionB = library.Factions[(Index(seed, count, 0) + 1) % count];
+        var hand = Math.Min(10, Math.Min(factionA.Deck.Count, factionB.Deck.Count));
         var state = new Godwoven.BoardState(
-            StarterCatalog.Create(), 2, 4, useRoundEnergy: true, mirroredPractice: true,
-            StarterCatalog.Create(), openingHandSize: 0, openingSeed: seed);
+            BattleLibrary.CopyDeck(factionA), 2, 4, useRoundEnergy: true, mirroredPractice: true,
+            BattleLibrary.CopyDeck(factionB), openingHandSize: hand, openingSeed: seed);
         state.PracticeRoundLimit = Math.Clamp(roundLimit, 1, 30);
         var toss = new Random(seed);
         var aOpens = Godwoven.CoinToss.PlayerOpens(toss);
         if (!state.BeginOpening()) throw new InvalidOperationException("The rules engine rejected the opening.");
         if (!state.AssignOpeningSeat(aOpens)) throw new InvalidOperationException("The rules engine rejected the coin toss.");
-        return new GodwovenRulesSession(state, new Random(seed ^ 0x51A7), aOpens ? "a" : "b");
+        return new GodwovenRulesSession(state, new Random(seed ^ 0x51A7), aOpens ? "a" : "b", factionA.Id, factionB.Id);
+    }
+
+    static int Index(int seed, int count, int salt)
+    {
+        var mixed = unchecked(seed * 31 + salt);
+        if (mixed == int.MinValue) mixed = 1;
+        return Math.Abs(mixed) % count;
     }
 
     public RulesSnapshot Snapshot()
@@ -344,6 +362,11 @@ public sealed class GodwovenRulesSession
         if (phase == Godwoven.BattlePhase.DeathChoiceTargets) return Skip(seat);
         if (phase == Godwoven.BattlePhase.ForecastChoice) return Forecast(seat, 0, false);
         if (phase == Godwoven.BattlePhase.MortalHandChoice) return Discard(seat, 0);
+        if (phase == Godwoven.BattlePhase.ResurrectionTarget)
+        {
+            var fallen = LegalTargets().FirstOrDefault();
+            if (fallen != 0) return Resurrect(seat, fallen, "offense", 0);
+        }
         var target = LegalTargets().FirstOrDefault();
         if (target != 0 && LegalTargets().Count > 0 && phase != Godwoven.BattlePhase.ResurrectionTarget)
             return Target(seat, target);

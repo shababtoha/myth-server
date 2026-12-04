@@ -6,8 +6,21 @@ namespace Godwoven.Server.Tests;
 public class MatchFlowTests
 {
     [Fact]
-    public void Starter_deck_strikes_escorts_and_ends()
+    public void Battle_deck_excludes_the_client_omissions_and_plays_to_the_end()
     {
+        var library = BattleLibrary.Current;
+        var report = string.Join(Environment.NewLine, library.Omitted.Select(item => $"{item.CardId} {item.Name}: {item.Reason}"));
+        var deckIds = library.Factions.SelectMany(faction => faction.Deck.Select(card => card.Id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.True(library.Factions.Count >= 3, report);
+        foreach (var faction in library.Factions)
+            Assert.NotEmpty(faction.Deck);
+        foreach (var id in BattleLibrary.KeptOutOfBattleDeck)
+        {
+            Assert.DoesNotContain(id, deckIds);
+            Assert.Contains(library.Omitted, item => item.CardId.Equals(id, StringComparison.OrdinalIgnoreCase));
+        }
+        Assert.DoesNotContain(library.Omitted, item => deckIds.Contains(item.CardId));
+
         var session = GodwovenRulesSession.Open(7, 4);
         var opener = session.OpeningSeat;
         var other = opener == "a" ? "b" : "a";
@@ -21,57 +34,23 @@ public class MatchFlowTests
         facts.AddRange(mulligan.Facts);
         Assert.Contains(facts, fact => fact is TurnStarted);
 
-        var denied = session.Play(other, "RM01", "offense", 0);
+        var denied = session.Play(other, "GR01", "offense", 0);
         Assert.False(denied.Ok);
         Assert.Equal(Err.NotYourTurn, denied.ErrorCode);
 
-        var opening = session.Play(opener, "RM01", "offense", 0);
-        Assert.True(opening.Ok, opening.ErrorMessage);
-        facts.AddRange(opening.Facts);
-        Assert.Contains(opening.Facts, fact => fact is CardPlayed);
-        Assert.Contains(opening.Facts, fact => fact is AbilityTriggered);
-
-        var answer = session.Play(other, "RM01", "offense", 0);
-        Assert.True(answer.Ok, answer.ErrorMessage);
-        facts.AddRange(answer.Facts);
-        if (answer.Snapshot.Phase == "target")
-        {
-            Assert.NotEmpty(answer.Snapshot.LegalTargets);
-            answer = session.Target(other, answer.Snapshot.LegalTargets[0]);
-            Assert.True(answer.Ok, answer.ErrorMessage);
-            facts.AddRange(answer.Facts);
-        }
-        Assert.Contains(facts, fact => fact is CombatResolved);
-
-        var escortSeat = answer.Snapshot.PromptSeat;
-        Assert.False(string.IsNullOrEmpty(escortSeat));
-        var escort = session.Play(escortSeat!, "RO10", "offense", 0);
-        Assert.True(escort.Ok, escort.ErrorMessage);
-        facts.AddRange(escort.Facts);
-        if (escort.Snapshot.Phase == "target")
-        {
-            escort = session.Target(escortSeat!, escort.Snapshot.LegalTargets[0]);
-            Assert.True(escort.Ok, escort.ErrorMessage);
-            facts.AddRange(escort.Facts);
-        }
-        if (!escort.Snapshot.GameOver && escort.Snapshot.CanFinish && escort.Snapshot.PromptSeat == escortSeat)
-        {
-            escort = session.Finish(escortSeat!);
-            Assert.True(escort.Ok, escort.ErrorMessage);
-            facts.AddRange(escort.Facts);
-        }
-        Assert.Contains(facts, fact => fact is UnitMoved moved && moved.FromLane != moved.ToLane);
-
-        var step = escort;
-        for (var guard = 0; guard < 48 && !step.Snapshot.GameOver; guard++)
+        var step = mulligan;
+        for (var guard = 0; guard < 80 && !step.Snapshot.GameOver; guard++)
         {
             var seat = step.Snapshot.PromptSeat;
-            Assert.False(string.IsNullOrEmpty(seat), step.Snapshot.Phase);
+            Assert.False(string.IsNullOrEmpty(seat), step.Snapshot.Phase + " " + step.Snapshot.Message);
             step = Act(session, seat!, step.Snapshot);
-            Assert.True(step.Ok, step.ErrorCode + " " + step.ErrorMessage);
+            Assert.True(step.Ok, step.ErrorCode + " " + step.ErrorMessage + " " + step.Snapshot.Message);
             facts.AddRange(step.Facts);
         }
-        Assert.True(step.Snapshot.GameOver);
+        Assert.True(step.Snapshot.GameOver, report);
+        Assert.Contains(facts, fact => fact is CardPlayed);
+        Assert.Contains(facts, fact => fact is AbilityTriggered);
+        Assert.Contains(facts, fact => fact is CombatResolved);
         Assert.Contains(facts, fact => fact is GameOverFact);
     }
 
@@ -79,7 +58,7 @@ public class MatchFlowTests
     public void Mulligan_rejects_a_play()
     {
         var session = GodwovenRulesSession.Open(3, 4);
-        var step = session.Play(session.OpeningSeat, "RM01", "offense", 0);
+        var step = session.Play(session.OpeningSeat, "GR01", "offense", 0);
         Assert.False(step.Ok);
         Assert.Equal(Err.Phase, step.ErrorCode);
     }
@@ -101,9 +80,12 @@ public class MatchFlowTests
                 return session.Forecast(seat, 0, false);
             case "discard":
                 return session.Discard(seat, 0);
+            case "resurrect":
+                if (snap.LegalTargets.Count > 0) return session.Resurrect(seat, snap.LegalTargets[0], "offense", 0);
+                break;
             case "ready":
-                var play = Choose(session, seat, snap);
-                if (play != null) return play;
+                var play = Choose(snap, seat);
+                if (play != null) return session.Play(seat, play.Value.CardId, play.Value.Lane, 0);
                 if (snap.CanPass) return session.Pass(seat);
                 break;
         }
@@ -112,19 +94,18 @@ public class MatchFlowTests
         return session.Forfeit(seat, "stuck");
     }
 
-    static RulesStep? Choose(GodwovenRulesSession session, string seat, RulesSnapshot snap)
+    static (string CardId, string Lane)? Choose(RulesSnapshot snap, string seat)
     {
         var hand = seat == "a" ? snap.HandA : snap.HandB;
-        var enemy = snap.Units.Any(unit => unit.Owner != seat && unit.Lane == "offense" && unit.Power > 0);
-        var ally = snap.Units.Any(unit => unit.Owner == seat && unit.Lane == "offense" && unit.Power > 0);
-        var aeneas = hand.FirstOrDefault(card => card.CardId == "RO10" && card.OffenseLegal);
-        var striker = hand.FirstOrDefault(card => card.CardId != "RO10" && card.OffenseLegal);
-        var mortal = hand.FirstOrDefault(card => card.CardId.StartsWith("RM", StringComparison.Ordinal) && card.OffenseLegal);
-        var defense = hand.FirstOrDefault(card => card.DefenseLegal);
-        if (aeneas != null && ally) return session.Play(seat, aeneas.CardId, "offense", 0);
-        if (striker != null && enemy) return session.Play(seat, striker.CardId, "offense", 0);
-        if (mortal != null && !enemy) return session.Play(seat, mortal.CardId, "offense", 0);
-        if (defense != null) return session.Play(seat, defense.CardId, "defense", 0);
+        CardFace? offense = null;
+        CardFace? defense = null;
+        foreach (var card in hand)
+        {
+            if (card.OffenseLegal && (offense == null || card.Energy < offense.Energy)) offense = card;
+            if (card.DefenseLegal && (defense == null || card.Energy < defense.Energy)) defense = card;
+        }
+        if (offense != null) return (offense.CardId, "offense");
+        if (defense != null) return (defense.CardId, "defense");
         return null;
     }
 }

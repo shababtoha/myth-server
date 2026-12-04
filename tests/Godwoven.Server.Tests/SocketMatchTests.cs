@@ -156,7 +156,6 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
     {
         var types = client.History.Select(item => item.Type).ToHashSet();
         Assert.Contains(Msg.CardPlayed, types);
-        Assert.Contains(Msg.UnitMoved, types);
         Assert.Contains(Msg.CombatResolved, types);
         Assert.Contains(Msg.AbilityTriggered, types);
         Assert.Contains(Msg.GameOver, types);
