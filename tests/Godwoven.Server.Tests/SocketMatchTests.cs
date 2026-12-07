@@ -1,7 +1,6 @@
 using System.Net.WebSockets;
-using System.Text.Json.Nodes;
 using Godwoven.Client;
-using Godwoven.Protocol;
+using Yggdrasil.Protocol;
 using Godwoven.Server;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
@@ -63,15 +62,15 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
         var http = _app.CreateClient();
         await using var host = await Connect(http, "Host");
         await using var guest = await Connect(http, "Guest");
-        var created = await host.CommandAsync(Msg.RoomCreate, new JsonObject());
+        var created = await host.CommandAsync(Msg.RoomCreate, new EmptyPayload());
         Assert.Equal("result", created.Kind);
-        var code = JsonRead.String(created.Payload, "code");
+        var code = WireRead.String(created.Payload, "code");
         Assert.False(string.IsNullOrWhiteSpace(code));
-        var joined = await guest.CommandAsync(Msg.RoomJoin, new JsonObject { ["code"] = code });
+        var joined = await guest.CommandAsync(Msg.RoomJoin, new RoomJoinPayload { Code = code });
         Assert.Equal("result", joined.Kind);
-        var started = await host.CommandAsync(Msg.RoomStart, new JsonObject());
+        var started = await host.CommandAsync(Msg.RoomStart, new EmptyPayload());
         Assert.Equal("result", started.Kind);
-        Assert.False(string.IsNullOrWhiteSpace(JsonRead.String(started.Payload, "matchId")));
+        Assert.False(string.IsNullOrWhiteSpace(WireRead.String(started.Payload, "matchId")));
         await Task.WhenAll(ScriptedSeat.PlayUntilOver(host, Cancel()), ScriptedSeat.PlayUntilOver(guest, Cancel()));
         AssertEvents(host);
     }
@@ -82,43 +81,43 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
         var http = _app.CreateClient();
         await using var aria = await Connect(http, "Aria");
         await using var bryn = await Connect(http, "Bryn");
-        await aria.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        var matched = await bryn.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        var firstId = JsonRead.String(matched.Payload, "matchId");
+        await aria.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        var matched = await bryn.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        var firstId = WireRead.String(matched.Payload, "matchId");
         var started = await WaitUntil(aria, item => item.Type == Msg.MatchStarted, Cancel());
-        Assert.Equal("Aria", JsonRead.String(started.Payload, "yourName"));
-        Assert.Equal("Bryn", JsonRead.String(started.Payload, "opponentName"));
-        Assert.Equal("Aria", JsonRead.String(started.Payload!["seats"]!["a"], "name"));
+        Assert.Equal("Aria", WireRead.String(started.Payload, "yourName"));
+        Assert.Equal("Bryn", WireRead.String(started.Payload, "opponentName"));
+        Assert.Equal("Aria", started.ReadPayload<MatchStartedPayload>()?.Seats?["a"].Name);
 
-        var conceded = await aria.CommandAsync(Msg.MatchConcede, new JsonObject());
+        var conceded = await aria.CommandAsync(Msg.MatchConcede, new EmptyPayload());
         Assert.Equal("result", conceded.Kind);
         var over = await WaitUntil(bryn, item => item.Type == Msg.GameOver && item.MatchId == firstId, Cancel());
-        Assert.Equal("concede", JsonRead.String(over.Payload, "reason"));
-        Assert.Equal("b", JsonRead.String(over.Payload, "winnerSeat"));
-        Assert.Equal("Bryn", JsonRead.String(over.Payload, "winnerName"));
+        Assert.Equal("concede", WireRead.String(over.Payload, "reason"));
+        Assert.Equal("b", WireRead.String(over.Payload, "winnerSeat"));
+        Assert.Equal("Bryn", WireRead.String(over.Payload, "winnerName"));
 
-        var waiting = await aria.CommandAsync(Msg.MatchRematch, new JsonObject());
-        Assert.True(JsonRead.Bool(waiting.Payload, "waiting"));
+        var waiting = await aria.CommandAsync(Msg.MatchRematch, new EmptyPayload());
+        Assert.True(WireRead.Bool(waiting.Payload, "waiting"));
         var requested = await WaitUntil(bryn, item => item.Type == Msg.RematchRequested, Cancel());
-        Assert.Equal("Aria", JsonRead.String(requested.Payload, "displayName"));
-        var again = await bryn.CommandAsync(Msg.MatchRematch, new JsonObject());
-        Assert.True(JsonRead.Bool(again.Payload, "matched"));
-        var secondId = JsonRead.String(again.Payload, "matchId");
+        Assert.Equal("Aria", WireRead.String(requested.Payload, "displayName"));
+        var again = await bryn.CommandAsync(Msg.MatchRematch, new EmptyPayload());
+        Assert.True(WireRead.Bool(again.Payload, "matched"));
+        var secondId = WireRead.String(again.Payload, "matchId");
         Assert.NotEqual(firstId, secondId);
         await WaitUntil(aria, item => item.Type == Msg.MatchStarted && item.MatchId == secondId, Cancel());
 
-        Assert.Equal("result", (await aria.CommandAsync(Msg.MatchLeave, new JsonObject())).Kind);
+        Assert.Equal("result", (await aria.CommandAsync(Msg.MatchLeave, new EmptyPayload())).Kind);
         var left = await WaitUntil(bryn, item => item.Type == Msg.GameOver && item.MatchId == secondId, Cancel());
-        Assert.Equal("leave", JsonRead.String(left.Payload, "reason"));
-        Assert.Equal("b", JsonRead.String(left.Payload, "winnerSeat"));
+        Assert.Equal("leave", WireRead.String(left.Payload, "reason"));
+        Assert.Equal("b", WireRead.String(left.Payload, "winnerSeat"));
 
-        var requeued = await aria.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        var requeued = await aria.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         Assert.Equal("result", requeued.Kind);
-        Assert.True(JsonRead.Bool(requeued.Payload, "queued"));
-        var repaired = await bryn.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        Assert.True(WireRead.Bool(requeued.Payload, "queued"));
+        var repaired = await bryn.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         Assert.Equal("result", repaired.Kind);
-        Assert.False(string.IsNullOrWhiteSpace(JsonRead.String(repaired.Payload, "matchId")));
-        Assert.NotEqual(secondId, JsonRead.String(repaired.Payload, "matchId"));
+        Assert.False(string.IsNullOrWhiteSpace(WireRead.String(repaired.Payload, "matchId")));
+        Assert.NotEqual(secondId, WireRead.String(repaired.Payload, "matchId"));
     }
 
     [Fact]
@@ -127,15 +126,15 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
         var http = _app.CreateClient();
         await using var aria = await Connect(http, "Aria");
         await using var bryn = await Connect(http, "Bryn");
-        await aria.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        await bryn.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        Assert.Equal("result", (await aria.CommandAsync(Msg.MatchForfeit, new JsonObject())).Kind);
+        await aria.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        await bryn.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        Assert.Equal("result", (await aria.CommandAsync(Msg.MatchForfeit, new EmptyPayload())).Kind);
         await WaitUntil(bryn, item => item.Type == Msg.GameOver, Cancel());
-        Assert.Equal("result", (await aria.CommandAsync(Msg.MatchRematch, new JsonObject())).Kind);
-        Assert.Equal("result", (await bryn.CommandAsync(Msg.MatchLeave, new JsonObject())).Kind);
+        Assert.Equal("result", (await aria.CommandAsync(Msg.MatchRematch, new EmptyPayload())).Kind);
+        Assert.Equal("result", (await bryn.CommandAsync(Msg.MatchLeave, new EmptyPayload())).Kind);
         var declined = await WaitUntil(aria, item => item.Type == Msg.RematchDeclined, Cancel());
-        Assert.Equal("left", JsonRead.String(declined.Payload, "reason"));
-        Assert.Equal("Bryn", JsonRead.String(declined.Payload, "name"));
+        Assert.Equal("left", WireRead.String(declined.Payload, "reason"));
+        Assert.Equal("Bryn", WireRead.String(declined.Payload, "name"));
     }
 
     [Fact]
@@ -144,14 +143,9 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
         var (a, b) = await Pair("casual");
         await using var _a = a;
         await using var _b = b;
-        var rejected = await a.CommandAsync(Msg.MatchPlay, new JsonObject
-        {
-            ["cardId"] = "RM01",
-            ["lane"] = "offense",
-            ["index"] = 0
-        });
+        var rejected = await a.CommandAsync(Msg.MatchPlay, new PlayPayload { CardId = "RM01", Lane = "offense", Index = 0 });
         Assert.Equal("error", rejected.Kind);
-        Assert.Equal(Err.Phase, JsonRead.String(rejected.Payload, "code"));
+        Assert.Equal(Err.Phase, WireRead.String(rejected.Payload, "code"));
     }
 
     [Fact]
@@ -161,18 +155,19 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
         var login = await GodwovenClient.GuestAsync(http, "Aria");
         await using var a = await Connect(http, login);
         await using var b = await Connect(http, "Bryn");
-        await a.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        await b.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        await a.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        await b.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         using var first = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var playing = ScriptedSeat.PlayUntilOver(b, first.Token);
         await WaitFor(a, Msg.MatchStarted, first.Token);
         var seen = a.History.Where(item => item.Seq.HasValue).Select(item => item.Seq!.Value).DefaultIfEmpty(0).Max();
         await a.DisposeAsync();
         await using var resumed = await Connect(http, login);
-        var resume = await resumed.CommandAsync(Msg.SessionResume, new JsonObject { ["afterSeq"] = seen });
+        var resume = await resumed.CommandAsync(Msg.SessionResume, new ResumeCommand { AfterSeq = seen });
         Assert.Equal("result", resume.Kind);
-        Assert.True(JsonRead.Long(resume.Payload, "currentSeq") >= seen);
-        Assert.NotNull(resume.Payload?["snapshot"]);
+        var resumedBody = resume.ReadPayload<ResumeResult>();
+        Assert.True((resumedBody?.CurrentSeq ?? 0) >= seen);
+        Assert.NotNull(resumedBody?.Snapshot);
         await Task.WhenAll(ScriptedSeat.PlayUntilOver(resumed, first.Token), playing);
         Assert.Contains(resumed.History, item => item.Type == Msg.GameOver);
     }
@@ -182,10 +177,10 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
         var http = _app.CreateClient();
         var left = await Connect(http, "Aria");
         var right = await Connect(http, "Bryn");
-        await left.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = mode });
-        var matched = await right.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = mode });
+        await left.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = mode });
+        var matched = await right.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = mode });
         Assert.Equal("result", matched.Kind);
-        Assert.False(string.IsNullOrWhiteSpace(JsonRead.String(matched.Payload, "matchId")));
+        Assert.False(string.IsNullOrWhiteSpace(WireRead.String(matched.Payload, "matchId")));
         return (left, right);
     }
 

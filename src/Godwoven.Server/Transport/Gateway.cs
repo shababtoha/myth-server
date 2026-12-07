@@ -2,14 +2,13 @@ using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Text;
 using System.Threading.Channels;
-using Godwoven.Protocol;
-using Codec = Godwoven.Protocol.Protocol;
+using Yggdrasil.Protocol;
+using Codec = Yggdrasil.Protocol.Protocol;
 using Godwoven.Server.Auth;
 using Godwoven.Server.Matches;
 using Godwoven.Server.Stores;
 using Godwoven.Server.Observability;
 using Microsoft.Extensions.Options;
-using System.Text.Json.Nodes;
 
 namespace Godwoven.Server.Transport;
 
@@ -154,7 +153,7 @@ public sealed class GameGateway
             if (player == null)
             {
                 outbound.TryWrite(Envelope.Error(null, Err.Unauthorized, "That token is not valid."));
-                outbound.TryWrite(Envelope.Event(Msg.SessionBye, new JsonObject { ["reason"] = "unauthorized" }));
+                outbound.TryWrite(Envelope.Event(Msg.SessionBye, new ByePayload { Reason = "unauthorized" }));
                 return;
             }
             playerId = player.Id;
@@ -179,14 +178,14 @@ public sealed class GameGateway
                     if (result.MessageType != WebSocketMessageType.Text)
                     {
                         outbound.TryWrite(Envelope.Error(null, Err.BadMessage, "Text frames only."));
-                        outbound.TryWrite(Envelope.Event(Msg.SessionBye, new JsonObject { ["reason"] = "bad-message" }));
+                        outbound.TryWrite(Envelope.Event(Msg.SessionBye, new ByePayload { Reason = "bad-message" }));
                         return;
                     }
                     message.Write(buffer, 0, result.Count);
                     if (message.Length > _options.MaxMessageBytes)
                     {
                         outbound.TryWrite(Envelope.Error(null, Err.BadMessage, "Message exceeds the size limit."));
-                        outbound.TryWrite(Envelope.Event(Msg.SessionBye, new JsonObject { ["reason"] = "too-large" }));
+                        outbound.TryWrite(Envelope.Event(Msg.SessionBye, new ByePayload { Reason = "too-large" }));
                         return;
                     }
                 }
@@ -234,7 +233,7 @@ public sealed class GameGateway
                         response = Envelope.Error(envelope.Id, Err.Unauthorized, "Send session.hello first.");
                     else
                     {
-                        player = await Accept(JsonRead.String(envelope.Payload, "token"), connectionId, outbound, cancellationToken);
+                        player = await Accept(envelope.ReadPayload<HelloPayload>()?.Token, connectionId, outbound, cancellationToken);
                         if (player == null)
                             response = Envelope.Error(envelope.Id, Err.Unauthorized, "That token is not valid.");
                         else
@@ -257,7 +256,7 @@ public sealed class GameGateway
         catch (OperationCanceledException) when (playerId == null && hello.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             outbound.TryWrite(Envelope.Error(null, Err.Unauthorized, "Hello timed out."));
-            outbound.TryWrite(Envelope.Event(Msg.SessionBye, new JsonObject { ["reason"] = "hello-timeout" }));
+            outbound.TryWrite(Envelope.Event(Msg.SessionBye, new ByePayload { Reason = "hello-timeout" }));
         }
         finally
         {
@@ -272,7 +271,7 @@ public sealed class GameGateway
         if (identity == null) return null;
         var player = await _coordinator.AuthenticateAsync(identity, ct);
         _sessions.Replace(player.Id, connectionId, () =>
-            outbound.TryWrite(Envelope.Event(Msg.SessionBye, new JsonObject { ["reason"] = "replaced" })));
+            outbound.TryWrite(Envelope.Event(Msg.SessionBye, new ByePayload { Reason = "replaced" })));
         await _coordinator.RebindAsync(player.Id, outbound, ct);
         _logger.LogInformation("Player {PlayerId} connected", player.Id);
         return player;
@@ -296,10 +295,10 @@ public sealed class GameGateway
             catch (OperationCanceledException) { return; }
             if (_clock.UtcNow - activity.When > timeout)
             {
-                outbound.TryWrite(Envelope.Event(Msg.SessionBye, new JsonObject { ["reason"] = "heartbeat" }));
+                outbound.TryWrite(Envelope.Event(Msg.SessionBye, new ByePayload { Reason = "heartbeat" }));
                 return;
             }
-            outbound.TryWrite(Envelope.Event(Msg.SessionPing, new JsonObject { ["nonce"] = Guid.NewGuid().ToString("N") }));
+            outbound.TryWrite(Envelope.Event(Msg.SessionPing, new PingPayload { Nonce = Guid.NewGuid().ToString("N") }));
         }
     }
 

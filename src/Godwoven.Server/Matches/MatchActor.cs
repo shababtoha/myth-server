@@ -1,8 +1,9 @@
+using System.Text.Json;
 using System.Threading.Channels;
 using Godwoven.Persistence;
-using Godwoven.Protocol;
 using Godwoven.Server.Rules;
-using System.Text.Json.Nodes;
+using Yggdrasil.Protocol;
+using Yggdrasil.Rules;
 
 namespace Godwoven.Server.Matches;
 
@@ -10,7 +11,7 @@ public sealed class AttachResult
 {
     public required string Seat { get; init; }
     public required long CurrentSeq { get; init; }
-    public required JsonNode Snapshot { get; init; }
+    public required MatchView Snapshot { get; init; }
     public required IReadOnlyList<Envelope> Events { get; init; }
 }
 
@@ -29,7 +30,7 @@ public sealed class MatchActor
 
     sealed class PublicItem : LogItem
     {
-        public required JsonNode Payload;
+        public required JsonElement Payload;
     }
 
     sealed class ViewItem : LogItem
@@ -143,13 +144,13 @@ public sealed class MatchActor
             _subs[playerId] = new Sub(seat, sink);
             CancelGrace(seat);
             var events = _log.Where(item => item.Seq > afterSeq).Select(item => Render(item, seat)).ToList();
-            var snap = WithNames(View(_rules.Snapshot(), seat), seat);
+            var snap = View(_rules.Snapshot(), seat);
             if (wasAway && !_finished)
             {
                 Publish(new PublicItem
                 {
                     Type = Msg.OpponentReconnected,
-                    Payload = new JsonObject { ["seat"] = seat, ["name"] = NameOf(seat) }
+                    Payload = ProtocolJson.Element(new OpponentReconnectedPayload { Seat = seat, Name = NameOf(seat) })
                 });
             }
             Nudge(seat, sink);
@@ -170,12 +171,12 @@ public sealed class MatchActor
             Publish(new PublicItem
             {
                 Type = Msg.OpponentDisconnected,
-                Payload = new JsonObject
+                Payload = ProtocolJson.Element(new OpponentDisconnectedPayload
                 {
-                    ["seat"] = seat,
-                    ["name"] = NameOf(seat),
-                    ["graceSeconds"] = (int)_grace.TotalSeconds
-                }
+                    Seat = seat,
+                    Name = NameOf(seat),
+                    GraceSeconds = (int)_grace.TotalSeconds
+                })
             });
             ArmGrace(seat);
         }, ct);
@@ -201,7 +202,7 @@ public sealed class MatchActor
                 Id, PlayerA, PlayerB, Mode, snap.OpeningSeat);
         }, ct);
 
-    public Task<RulesStep> CommandAsync(string playerId, string type, JsonNode? payload, CancellationToken ct) =>
+    public Task<RulesStep> CommandAsync(string playerId, string type, JsonElement? payload, CancellationToken ct) =>
         Enqueue(() =>
         {
             var seat = SeatOf(playerId);
@@ -211,16 +212,16 @@ public sealed class MatchActor
             return step;
         }, ct);
 
-    RulesStep Dispatch(string seat, string type, JsonNode? payload) => type switch
+    RulesStep Dispatch(string seat, string type, JsonElement? payload) => type switch
     {
-        Msg.MatchMulligan => _rules.Mulligan(seat, JsonRead.Strings(payload, "cardIds")),
-        Msg.MatchPlay => _rules.Play(seat, JsonRead.String(payload, "cardId") ?? "", JsonRead.String(payload, "lane") ?? "", JsonRead.Int(payload, "index")),
-        Msg.MatchTarget => _rules.Target(seat, JsonRead.Int(payload, "unitId")),
+        Msg.MatchMulligan => _rules.Mulligan(seat, Body<MulliganPayload>(payload)?.CardIds ?? Array.Empty<string>()),
+        Msg.MatchPlay => Play(seat, Body<PlayPayload>(payload)),
+        Msg.MatchTarget => _rules.Target(seat, Body<TargetPayload>(payload)?.UnitId ?? 0),
         Msg.MatchFinish => _rules.Finish(seat),
-        Msg.MatchMove => _rules.Move(seat, JsonRead.Bool(payload, "retreat")),
-        Msg.MatchResurrect => _rules.Resurrect(seat, JsonRead.Int(payload, "unitId"), JsonRead.String(payload, "lane") ?? "", JsonRead.Int(payload, "index")),
-        Msg.MatchForecast => _rules.Forecast(seat, JsonRead.Int(payload, "index"), JsonRead.Bool(payload, "bottom")),
-        Msg.MatchDiscard => _rules.Discard(seat, JsonRead.Int(payload, "index")),
+        Msg.MatchMove => _rules.Move(seat, Body<MovePayload>(payload)?.Retreat ?? false),
+        Msg.MatchResurrect => Resurrect(seat, Body<ResurrectPayload>(payload)),
+        Msg.MatchForecast => Forecast(seat, Body<ForecastPayload>(payload)),
+        Msg.MatchDiscard => _rules.Discard(seat, Body<DiscardPayload>(payload)?.Index ?? 0),
         Msg.MatchSkip => _rules.Skip(seat),
         Msg.MatchPass => _rules.Pass(seat),
         Msg.MatchForfeit => _rules.Forfeit(seat, "forfeit"),
@@ -228,6 +229,22 @@ public sealed class MatchActor
         Msg.MatchLeave => _rules.Forfeit(seat, "leave"),
         _ => RulesStep.Fail(Err.UnknownType, "This match does not understand " + type + ".", _rules.Snapshot())
     };
+
+    static T? Body<T>(JsonElement? payload) where T : class
+    {
+        if (payload is not { } element) return null;
+        if (element.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return null;
+        return ProtocolJson.Read<T>(element);
+    }
+
+    RulesStep Play(string seat, PlayPayload? play) =>
+        _rules.Play(seat, play?.CardId ?? "", play?.Lane ?? "", play?.Index ?? 0);
+
+    RulesStep Resurrect(string seat, ResurrectPayload? play) =>
+        _rules.Resurrect(seat, play?.UnitId ?? 0, play?.Lane ?? "", play?.Index ?? 0);
+
+    RulesStep Forecast(string seat, ForecastPayload? play) =>
+        _rules.Forecast(seat, play?.Index ?? 0, play?.Bottom ?? false);
 
     void Commit(RulesStep step)
     {
@@ -255,77 +272,101 @@ public sealed class MatchActor
 
     void PublishFact(RulesFact fact)
     {
-        JsonObject payload = fact switch
+        switch (fact)
         {
-            MulliganResolved m => new JsonObject { ["seat"] = m.Seat, ["swapped"] = m.Swapped },
-            TurnStarted t => new JsonObject { ["seat"] = t.Seat, ["round"] = t.Round },
-            TurnEnded t => new JsonObject { ["seat"] = t.Seat, ["reason"] = t.Reason },
-            CardPlayed c => new JsonObject
-            {
-                ["seat"] = c.Seat, ["cardId"] = c.CardId, ["name"] = c.Name, ["tier"] = c.Tier,
-                ["lane"] = c.Lane, ["slot"] = c.Slot, ["unitId"] = c.UnitId, ["energy"] = c.Energy,
-                ["power"] = c.Power, ["mode"] = c.Mode
-            },
-            UnitMoved m => new JsonObject
-            {
-                ["unitId"] = m.UnitId, ["cardId"] = m.CardId, ["fromLane"] = m.FromLane, ["fromSlot"] = m.FromSlot,
-                ["toLane"] = m.ToLane, ["toSlot"] = m.ToSlot
-            },
-            CombatResolved c => new JsonObject
-            {
-                ["unitId"] = c.UnitId, ["cardId"] = c.CardId, ["damage"] = c.Damage,
-                ["defeated"] = c.Defeated, ["remainingPower"] = c.RemainingPower
-            },
-            AbilityTriggered a => new JsonObject { ["seat"] = a.Seat, ["cardId"] = a.CardId, ["ability"] = a.Ability, ["detail"] = a.Detail },
-            RoundAdvanced r => new JsonObject
-            {
-                ["fromRound"] = r.FromRound, ["toRound"] = r.ToRound, ["gloryA"] = r.GloryA, ["gloryB"] = r.GloryB,
-                ["matchEnded"] = r.MatchEnded
-            },
-            GameOverFact g => new JsonObject
-            {
-                ["outcome"] = g.Outcome,
-                ["winnerSeat"] = g.WinnerSeat,
-                ["winnerName"] = g.WinnerSeat == "a" ? NameA : g.WinnerSeat == "b" ? NameB : null,
-                ["reason"] = g.Reason,
-                ["gloryA"] = g.GloryA,
-                ["gloryB"] = g.GloryB,
-                ["nameA"] = NameA,
-                ["nameB"] = NameB
-            },
-            _ => new JsonObject()
-        };
-        var seatName = JsonRead.String(payload, "seat");
-        if (seatName is "a" or "b")
-        {
-            var playerName = NameOf(seatName);
-            if (payload["name"] == null) payload["name"] = playerName;
-            else payload["playerName"] = playerName;
+            case MulliganResolved m:
+                PublishPublic(Msg.MulliganResolved, new MulliganResolvedPayload { Seat = m.Seat, Name = NameOf(m.Seat), Swapped = m.Swapped });
+                break;
+            case TurnStarted t:
+                PublishPublic(Msg.TurnStarted, new TurnPayload { Seat = t.Seat, Name = NameOf(t.Seat), Round = t.Round });
+                break;
+            case TurnEnded t:
+                PublishPublic(Msg.TurnEnded, new TurnPayload { Seat = t.Seat, Name = NameOf(t.Seat), Reason = t.Reason });
+                break;
+            case CardPlayed c:
+                PublishPublic(Msg.CardPlayed, new CardPlayedPayload
+                {
+                    Seat = c.Seat,
+                    PlayerName = NameOf(c.Seat),
+                    CardId = c.CardId,
+                    Name = c.Name,
+                    Tier = c.Tier,
+                    Lane = c.Lane,
+                    Slot = c.Slot,
+                    UnitId = c.UnitId,
+                    Energy = c.Energy,
+                    Power = c.Power,
+                    Mode = c.Mode
+                });
+                break;
+            case UnitMoved m:
+                PublishPublic(Msg.UnitMoved, new UnitMovedPayload
+                {
+                    UnitId = m.UnitId,
+                    CardId = m.CardId,
+                    FromLane = m.FromLane,
+                    FromSlot = m.FromSlot,
+                    ToLane = m.ToLane,
+                    ToSlot = m.ToSlot
+                });
+                break;
+            case CombatResolved c:
+                PublishPublic(Msg.CombatResolved, new CombatResolvedPayload
+                {
+                    UnitId = c.UnitId,
+                    CardId = c.CardId,
+                    Damage = c.Damage,
+                    Defeated = c.Defeated,
+                    RemainingPower = c.RemainingPower
+                });
+                break;
+            case AbilityTriggered a:
+                PublishPublic(Msg.AbilityTriggered, new AbilityTriggeredPayload
+                {
+                    Seat = a.Seat,
+                    Name = NameOf(a.Seat),
+                    CardId = a.CardId,
+                    Ability = a.Ability,
+                    Detail = a.Detail
+                });
+                break;
+            case RoundAdvanced r:
+                PublishPublic(Msg.RoundAdvanced, new RoundAdvancedPayload
+                {
+                    FromRound = r.FromRound,
+                    ToRound = r.ToRound,
+                    GloryA = r.GloryA,
+                    GloryB = r.GloryB,
+                    MatchEnded = r.MatchEnded
+                });
+                break;
+            case GameOverFact g:
+                PublishPublic(Msg.GameOver, new GameOverPayload
+                {
+                    Outcome = g.Outcome,
+                    WinnerSeat = g.WinnerSeat,
+                    WinnerName = g.WinnerSeat == "a" ? NameA : g.WinnerSeat == "b" ? NameB : null,
+                    Reason = g.Reason,
+                    GloryA = g.GloryA,
+                    GloryB = g.GloryB,
+                    NameA = NameA,
+                    NameB = NameB
+                });
+                break;
         }
-        var type = fact switch
-        {
-            MulliganResolved => Msg.MulliganResolved,
-            TurnStarted => Msg.TurnStarted,
-            TurnEnded => Msg.TurnEnded,
-            CardPlayed => Msg.CardPlayed,
-            UnitMoved => Msg.UnitMoved,
-            CombatResolved => Msg.CombatResolved,
-            AbilityTriggered => Msg.AbilityTriggered,
-            RoundAdvanced => Msg.RoundAdvanced,
-            GameOverFact => Msg.GameOver,
-            _ => "match.note"
-        };
-        Publish(new PublicItem { Type = type, Payload = payload });
     }
+
+    void PublishPublic<T>(string type, T payload) =>
+        Publish(new PublicItem { Type = type, Payload = ProtocolJson.Element(payload) });
 
     void Publish(LogItem item)
     {
         item.Seq = ++_seq;
         _log.Add(item);
         if (item is PublicItem pub)
-            _journal.Append(new StoredEvent(Id, item.Seq, pub.Type, pub.Payload.ToJsonString(), DateTimeOffset.UtcNow));
+            _journal.Append(new StoredEvent(Id, item.Seq, pub.Type, pub.Payload.GetRawText(), DateTimeOffset.UtcNow));
         else if (item is ViewItem { Started: true })
-            _journal.Append(new StoredEvent(Id, item.Seq, Msg.MatchStarted, OpeningAudit().ToJsonString(), DateTimeOffset.UtcNow));
+            _journal.Append(new StoredEvent(Id, item.Seq, Msg.MatchStarted, OpeningAudit(), DateTimeOffset.UtcNow));
         foreach (var (_, sub) in _subs)
             sub.Sink.TryWrite(Render(item, sub.Seat));
     }
@@ -343,63 +384,96 @@ public sealed class MatchActor
 
     Envelope Render(LogItem item, string seat)
     {
-        JsonNode payload = item switch
+        if (item is PublicItem pub)
         {
-            PublicItem pub => pub.Payload,
-            ViewItem view => WithNames(view.Started ? Started(view.Snapshot, seat) : View(view.Snapshot, seat), seat),
-            _ => new JsonObject()
-        };
-        return Envelope.Event(item.Type, payload?.DeepClone(), item.Seq, Id);
+            return new Envelope
+            {
+                V = Yggdrasil.Protocol.Protocol.Version,
+                Kind = Kind.Event,
+                Type = item.Type,
+                Seq = item.Seq,
+                MatchId = Id,
+                Payload = pub.Payload.Clone()
+            };
+        }
+        if (item is ViewItem view && view.Started)
+            return Envelope.Event(item.Type, Started(view.Snapshot, seat), item.Seq, Id);
+        if (item is ViewItem state)
+            return Envelope.Event(item.Type, View(state.Snapshot, seat), item.Seq, Id);
+        return Envelope.Event(item.Type, new EmptyPayload(), item.Seq, Id);
     }
 
-    JsonObject Started(RulesSnapshot snap, string seat)
+    MatchStartedPayload Started(RulesSnapshot snap, string seat)
     {
         var view = View(snap, seat);
-        view["catalog"] = _rules.Catalog;
-        view["yourFaction"] = seat == "a" ? _rules.FactionA : _rules.FactionB;
-        view["opponentFaction"] = seat == "a" ? _rules.FactionB : _rules.FactionA;
-        view["mode"] = Mode;
-        view["slotsPerLane"] = 4;
-        var lanes = new JsonArray
-        {
-            new JsonObject { ["id"] = "defense", ["engineLane"] = 0 },
-            new JsonObject { ["id"] = "offense", ["engineLane"] = 1 }
-        };
-        view["lanes"] = lanes;
-        var checkpoints = new JsonArray();
-        foreach (var point in Godwoven.BattleLayout.Checkpoints)
+        var checkpoints = new List<int>();
+        foreach (var point in BattleLayout.Checkpoints)
             if (point <= snap.RoundLimit) checkpoints.Add(point);
-        view["checkpoints"] = checkpoints;
-        view["seats"] = new JsonObject
+        return new MatchStartedPayload
         {
-            ["a"] = new JsonObject { ["playerId"] = PlayerA, ["displayName"] = NameA, ["name"] = NameA },
-            ["b"] = new JsonObject { ["playerId"] = PlayerB, ["displayName"] = NameB, ["name"] = NameB }
+            Catalog = _rules.Catalog,
+            YourFaction = seat == "a" ? _rules.FactionA : _rules.FactionB,
+            OpponentFaction = seat == "a" ? _rules.FactionB : _rules.FactionA,
+            Mode = Mode,
+            SlotsPerLane = 4,
+            Lanes = new[]
+            {
+                new LaneInfo { Id = "defense", EngineLane = 0 },
+                new LaneInfo { Id = "offense", EngineLane = 1 }
+            },
+            Checkpoints = checkpoints.ToArray(),
+            Seats = new Dictionary<string, PlayerRef>
+            {
+                ["a"] = Person(PlayerA, NameA),
+                ["b"] = Person(PlayerB, NameB)
+            },
+            YourSeat = view.YourSeat,
+            Phase = view.Phase,
+            AwaitingYou = view.AwaitingYou,
+            PromptSeat = view.PromptSeat,
+            OpeningSeat = view.OpeningSeat,
+            Round = view.Round,
+            RoundLimit = view.RoundLimit,
+            YourEnergy = view.YourEnergy,
+            OpponentEnergy = view.OpponentEnergy,
+            YourGlory = view.YourGlory,
+            OpponentGlory = view.OpponentGlory,
+            YourName = view.YourName,
+            OpponentName = view.OpponentName,
+            YourHand = view.YourHand,
+            OpponentHandCount = view.OpponentHandCount,
+            Units = view.Units,
+            LegalTargets = view.LegalTargets,
+            CanPass = view.CanPass,
+            CanFinish = view.CanFinish,
+            CanSkip = view.CanSkip,
+            ForecastChoices = view.ForecastChoices,
+            GameOver = view.GameOver,
+            Outcome = view.Outcome,
+            WinnerSeat = view.WinnerSeat,
+            Reason = view.Reason,
+            Message = view.Message
         };
-        return view;
     }
 
-    JsonObject OpeningAudit() => new()
-    {
-        ["catalog"] = _rules.Catalog,
-        ["factionA"] = _rules.FactionA,
-        ["factionB"] = _rules.FactionB,
-        ["mode"] = Mode,
-        ["openingSeat"] = _rules.OpeningSeat,
-        ["playerA"] = new JsonObject { ["playerId"] = PlayerA, ["displayName"] = NameA, ["name"] = NameA },
-        ["playerB"] = new JsonObject { ["playerId"] = PlayerB, ["displayName"] = NameB, ["name"] = NameB }
-    };
+    string OpeningAudit() =>
+        JsonSerializer.Serialize(new
+        {
+            catalog = _rules.Catalog,
+            factionA = _rules.FactionA,
+            factionB = _rules.FactionB,
+            mode = Mode,
+            openingSeat = _rules.OpeningSeat,
+            playerA = new { playerId = PlayerA, displayName = NameA, name = NameA },
+            playerB = new { playerId = PlayerB, displayName = NameB, name = NameB }
+        });
 
     string NameOf(string seat) => seat == "a" ? NameA : NameB;
 
-    JsonObject WithNames(JsonObject view, string seat)
-    {
-        var youA = seat == "a";
-        view["yourName"] = youA ? NameA : NameB;
-        view["opponentName"] = youA ? NameB : NameA;
-        return view;
-    }
+    static PlayerRef Person(string playerId, string name) =>
+        new() { PlayerId = playerId, DisplayName = name, Name = name };
 
-    static JsonObject View(RulesSnapshot snap, string seat)
+    MatchView View(RulesSnapshot snap, string seat)
     {
         var youA = seat == "a";
         var hand = youA ? snap.HandA : snap.HandB;
@@ -407,85 +481,67 @@ public sealed class MatchActor
         var awaiting = snap.Phase == "mulligan"
             ? (youA ? snap.AwaitingMulliganA : snap.AwaitingMulliganB)
             : snap.PromptSeat == seat;
-        var units = new JsonArray();
-        foreach (var unit in snap.Units)
+        return new MatchView
         {
-            units.Add(new JsonObject
+            YourSeat = seat,
+            Phase = snap.Phase,
+            AwaitingYou = awaiting,
+            PromptSeat = snap.PromptSeat,
+            OpeningSeat = snap.OpeningSeat,
+            Round = snap.Round,
+            RoundLimit = snap.RoundLimit,
+            YourEnergy = youA ? snap.EnergyA : snap.EnergyB,
+            OpponentEnergy = youA ? snap.EnergyB : snap.EnergyA,
+            YourGlory = youA ? snap.GloryA : snap.GloryB,
+            OpponentGlory = youA ? snap.GloryB : snap.GloryA,
+            YourName = youA ? NameA : NameB,
+            OpponentName = youA ? NameB : NameA,
+            YourHand = Cards(hand),
+            OpponentHandCount = opponentCount,
+            Units = snap.Units.Select(unit => new Yggdrasil.Protocol.UnitView
             {
-                ["unitId"] = unit.UnitId,
-                ["cardId"] = unit.CardId,
-                ["name"] = unit.Name,
-                ["owner"] = unit.Owner,
-                ["yours"] = unit.Owner == seat,
-                ["lane"] = unit.Lane,
-                ["slot"] = unit.Slot,
-                ["order"] = unit.Order,
-                ["power"] = unit.Power,
-                ["maxPower"] = unit.MaxPower,
-                ["classTag"] = unit.ClassTag,
-                ["tier"] = unit.Tier,
-                ["ward"] = unit.Ward,
-                ["armor"] = unit.Armor
-            });
-        }
-        return new JsonObject
-        {
-            ["yourSeat"] = seat,
-            ["phase"] = snap.Phase,
-            ["awaitingYou"] = awaiting,
-            ["promptSeat"] = snap.PromptSeat,
-            ["openingSeat"] = snap.OpeningSeat,
-            ["round"] = snap.Round,
-            ["roundLimit"] = snap.RoundLimit,
-            ["yourEnergy"] = youA ? snap.EnergyA : snap.EnergyB,
-            ["opponentEnergy"] = youA ? snap.EnergyB : snap.EnergyA,
-            ["yourGlory"] = youA ? snap.GloryA : snap.GloryB,
-            ["opponentGlory"] = youA ? snap.GloryB : snap.GloryA,
-            ["yourHand"] = Cards(hand),
-            ["opponentHandCount"] = opponentCount,
-            ["units"] = units,
-            ["legalTargets"] = Ints(snap.LegalTargets),
-            ["canPass"] = awaiting && snap.CanPass,
-            ["canFinish"] = awaiting && snap.CanFinish,
-            ["canSkip"] = awaiting && snap.CanSkip,
-            ["forecastChoices"] = snap.ForecastChoices,
-            ["gameOver"] = snap.GameOver,
-            ["outcome"] = snap.Outcome,
-            ["winnerSeat"] = snap.WinnerSeat,
-            ["reason"] = snap.Reason,
-            ["message"] = snap.Message
+                UnitId = unit.UnitId,
+                CardId = unit.CardId,
+                Name = unit.Name,
+                Owner = unit.Owner,
+                Yours = unit.Owner == seat,
+                Lane = unit.Lane,
+                Slot = unit.Slot,
+                Order = unit.Order,
+                Power = unit.Power,
+                MaxPower = unit.MaxPower,
+                ClassTag = unit.ClassTag,
+                Tier = unit.Tier,
+                Ward = unit.Ward,
+                Armor = unit.Armor
+            }).ToArray(),
+            LegalTargets = snap.LegalTargets.ToArray(),
+            CanPass = awaiting && snap.CanPass,
+            CanFinish = awaiting && snap.CanFinish,
+            CanSkip = awaiting && snap.CanSkip,
+            ForecastChoices = snap.ForecastChoices,
+            GameOver = snap.GameOver,
+            Outcome = snap.Outcome,
+            WinnerSeat = snap.WinnerSeat,
+            Reason = snap.Reason,
+            Message = snap.Message
         };
     }
 
-    static JsonArray Cards(IReadOnlyList<CardFace> cards)
+    static HandCard[] Cards(IReadOnlyList<CardFace> cards) => cards.Select(card => new HandCard
     {
-        var array = new JsonArray();
-        foreach (var card in cards)
-        {
-            array.Add(new JsonObject
-            {
-                ["cardId"] = card.CardId,
-                ["name"] = card.Name,
-                ["faction"] = card.Faction,
-                ["classTag"] = card.ClassTag,
-                ["tier"] = card.Tier,
-                ["energy"] = card.Energy,
-                ["power"] = card.Power,
-                ["offense"] = card.Offense,
-                ["defense"] = card.Defense,
-                ["offenseLegal"] = card.OffenseLegal,
-                ["defenseLegal"] = card.DefenseLegal
-            });
-        }
-        return array;
-    }
-
-    static JsonArray Ints(IReadOnlyList<int> values)
-    {
-        var array = new JsonArray();
-        foreach (var value in values) array.Add(value);
-        return array;
-    }
+        CardId = card.CardId,
+        Name = card.Name,
+        Faction = card.Faction,
+        ClassTag = card.ClassTag,
+        Tier = card.Tier,
+        Energy = card.Energy,
+        Power = card.Power,
+        Offense = card.Offense,
+        Defense = card.Defense,
+        OffenseLegal = card.OffenseLegal,
+        DefenseLegal = card.DefenseLegal
+    }).ToArray();
 
     void Arm(RulesSnapshot snap)
     {

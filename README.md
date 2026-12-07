@@ -1,6 +1,6 @@
 # Godwoven server
 
-Authoritative multiplayer server for the Godwoven card game. Clients speak the WebSocket protocol in [docs/PROTOCOL.md](docs/PROTOCOL.md). The match rules are the client's own C# engine, vendored from [shababtoha/myth](https://github.com/shababtoha/myth) and pinned in [vendor/godwoven/PIN](vendor/godwoven/PIN). Why that copy exists, and how a second process would share state, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Authoritative multiplayer server for the Godwoven card game. Clients speak the WebSocket protocol in [docs/PROTOCOL.md](docs/PROTOCOL.md). The match rules and the wire contract come from the [Yggdrasil](https://github.com/shababtoha/yggdrasil) submodule at `external/yggdrasil`. Why that copy exists, and how a second process would share state, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 The owner's tree for this repo is `E:\Godwoven - Server`. The Unity client is `E:\Godwoven`.
 
@@ -116,4 +116,4 @@ GitHub Actions runs the test suite, the image build, and the compose end-to-end 
 
 ## Rules
 
-The vendored engine is the same source the client's `dotnet test` compiles. Refresh it from a myth checkout with `scripts/sync-rules.ps1 -Myth "E:\Godwoven"` or `scripts/sync-rules.sh /path/to/myth`, then run the tests. Details are in [vendor/godwoven/README.md](vendor/godwoven/README.md).
+Rules, protocol, and the battle catalog live in the `external/yggdrasil` submodule (`Yggdrasil.Rules`, `Yggdrasil.Protocol`, and `Yggdrasil.Catalog`). The pin is the commit recorded by the submodule. It moves to tag `v0.1.0` once that release exists. Clone with `git submodule update --init --recursive`.

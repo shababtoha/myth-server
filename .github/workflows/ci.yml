@@ -12,6 +12,8 @@ jobs:
       TESTCONTAINERS_RYUK_DISABLED: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
@@ -22,6 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - name: Build image
         run: docker build -t godwoven-server .
       - name: Build production image
@@ -39,5 +43,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - name: Compose end to end
         run: bash scripts/e2e.sh

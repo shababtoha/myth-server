@@ -1,10 +1,10 @@
 using System.Net.WebSockets;
 using System.Text;
-using System.Text.Json.Nodes;
+using System.Text.Json;
 using Godwoven.Client;
 using Godwoven.Persistence;
-using Godwoven.Protocol;
-using Codec = Godwoven.Protocol.Protocol;
+using Yggdrasil.Protocol;
+using Codec = Yggdrasil.Protocol.Protocol;
 using Godwoven.Server;
 using Godwoven.Server.Auth;
 using Godwoven.Server.Stores;
@@ -90,7 +90,7 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         Assert.Equal(1000, stored.Rating);
 
         var denied = await ReadUntil(host, "not-a-token", item => item.Kind == "error" || item.Type == Msg.SessionBye, TimeSpan.FromSeconds(5));
-        Assert.Contains(denied, item => JsonRead.String(item.Payload, "code") == Err.Unauthorized);
+        Assert.Contains(denied, item => WireRead.String(item.Payload, "code") == Err.Unauthorized);
     }
 
     [Fact]
@@ -105,12 +105,12 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         var login = await GodwovenClient.GuestAsync(http, "Pulse");
         var silent = await ReadUntil(host, login.AccessToken, item => item.Type == Msg.SessionBye, TimeSpan.FromSeconds(8));
         Assert.Contains(silent, item => item.Type == Msg.SessionPing);
-        Assert.Contains(silent, item => item.Type == Msg.SessionBye && JsonRead.String(item.Payload, "reason") == "heartbeat");
+        Assert.Contains(silent, item => item.Type == Msg.SessionBye && WireRead.String(item.Payload, "reason") == "heartbeat");
 
         await using var alive = await Connect(host, await GodwovenClient.GuestAsync(http, "Pulse2"));
         await Task.Delay(TimeSpan.FromSeconds(5));
         Assert.DoesNotContain(alive.Client.History, item => item.Type == Msg.SessionBye);
-        var pong = await alive.Client.CommandAsync(Msg.SessionPing, new JsonObject { ["nonce"] = "n" });
+        var pong = await alive.Client.CommandAsync(Msg.SessionPing, new PingPayload { Nonce = "n" });
         Assert.Equal("result", pong.Kind);
     }
 
@@ -121,54 +121,55 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         var http = host.CreateClient();
         await using var left = await Connect(host, await GodwovenClient.GuestAsync(http, "Left"));
         await using var right = await Connect(host, await GodwovenClient.GuestAsync(http, "Right"));
-        var queued = await left.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        var queued = await left.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         Assert.Equal("result", queued.Kind);
-        Assert.True(JsonRead.Bool(queued.Payload, "queued"));
+        Assert.True(WireRead.Bool(queued.Payload, "queued"));
 
-        var matched = await right.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        var matched = await right.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         Assert.Equal("result", matched.Kind);
-        var matchId = JsonRead.String(matched.Payload, "matchId");
+        var matchId = WireRead.String(matched.Payload, "matchId");
         Assert.False(string.IsNullOrWhiteSpace(matchId));
         await using var extra = await Connect(host, await GodwovenClient.GuestAsync(http, "Extra"));
-        var joined = await extra.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        Assert.True(JsonRead.Bool(joined.Payload, "queued"));
-        var leftQueue = await extra.Client.CommandAsync(Msg.QueueLeave, new JsonObject());
+        var joined = await extra.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        Assert.True(WireRead.Bool(joined.Payload, "queued"));
+        var leftQueue = await extra.Client.CommandAsync(Msg.QueueLeave, new EmptyPayload());
         Assert.Equal("result", leftQueue.Kind);
-        Assert.True(JsonRead.Bool(leftQueue.Payload, "left"));
+        Assert.True(WireRead.Bool(leftQueue.Payload, "left"));
         await WaitFor(left.Client, Msg.MatchStarted, TimeSpan.FromSeconds(10));
         var startedView = left.Client.History.Last(item => item.Type == Msg.MatchStarted);
-        Assert.Equal("Left", JsonRead.String(startedView.Payload, "yourName"));
-        Assert.Equal("Right", JsonRead.String(startedView.Payload, "opponentName"));
+        Assert.Equal("Left", WireRead.String(startedView.Payload, "yourName"));
+        Assert.Equal("Right", WireRead.String(startedView.Payload, "opponentName"));
 
-        var unknown = await left.Client.CommandAsync("match.nope", new JsonObject());
-        Assert.Equal(Err.UnknownType, JsonRead.String(unknown.Payload, "code"));
-        var early = await left.Client.CommandAsync(Msg.MatchPlay, new JsonObject { ["cardId"] = "GR01", ["lane"] = "offense", ["index"] = 0 });
-        Assert.Equal(Err.Phase, JsonRead.String(early.Payload, "code"));
+        var unknown = await left.Client.CommandAsync("match.nope", new EmptyPayload());
+        Assert.Equal(Err.UnknownType, WireRead.String(unknown.Payload, "code"));
+        var early = await left.Client.CommandAsync(Msg.MatchPlay, new PlayPayload { CardId = "GR01", Lane = "offense", Index = 0 });
+        Assert.Equal(Err.Phase, WireRead.String(early.Payload, "code"));
 
-        Assert.Equal("result", (await left.Client.CommandAsync(Msg.MatchMulligan, new JsonObject { ["cardIds"] = new JsonArray() })).Kind);
-        Assert.Equal("result", (await right.Client.CommandAsync(Msg.MatchMulligan, new JsonObject { ["cardIds"] = new JsonArray() })).Kind);
+        Assert.Equal("result", (await left.Client.CommandAsync(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() })).Kind);
+        Assert.Equal("result", (await right.Client.CommandAsync(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() })).Kind);
         var leftReady = await WaitPrompt(left.Client, "ready");
         var rightReady = await WaitPrompt(right.Client, "ready");
-        var waiting = JsonRead.Bool(leftReady, "awaitingYou") ? right : left;
-        var late = await waiting.Client.CommandAsync(Msg.MatchPlay, new JsonObject { ["cardId"] = "NOPE", ["lane"] = "offense", ["index"] = 0 });
-        Assert.Equal(Err.NotYourTurn, JsonRead.String(late.Payload, "code"));
-        var actor = JsonRead.Bool(leftReady, "awaitingYou") ? left : right;
-        var illegal = await actor.Client.CommandAsync(Msg.MatchPlay, new JsonObject { ["cardId"] = "NOPE", ["lane"] = "offense", ["index"] = 0 });
-        Assert.Equal(Err.Illegal, JsonRead.String(illegal.Payload, "code"));
+        var waiting = WireRead.Bool(leftReady, "awaitingYou") ? right : left;
+        var late = await waiting.Client.CommandAsync(Msg.MatchPlay, new PlayPayload { CardId = "NOPE", Lane = "offense", Index = 0 });
+        Assert.Equal(Err.NotYourTurn, WireRead.String(late.Payload, "code"));
+        var actor = WireRead.Bool(leftReady, "awaitingYou") ? left : right;
+        var illegal = await actor.Client.CommandAsync(Msg.MatchPlay, new PlayPayload { CardId = "NOPE", Lane = "offense", Index = 0 });
+        Assert.Equal(Err.Illegal, WireRead.String(illegal.Payload, "code"));
 
         await left.DisposeAsync();
         await using var resumed = await Connect(host, left.Login);
-        var resume = await resumed.Client.CommandAsync(Msg.SessionResume, new JsonObject { ["afterSeq"] = 0 });
+        var resume = await resumed.Client.CommandAsync(Msg.SessionResume, new ResumeCommand { AfterSeq = 0 });
         Assert.Equal("result", resume.Kind);
-        Assert.Equal(matchId, JsonRead.String(resume.Payload, "matchId"));
-        Assert.NotNull(resume.Payload?["snapshot"]);
-        var replay = resume.Payload!["events"]!.AsArray();
+        var resumedBody = resume.ReadPayload<ResumeResult>();
+        Assert.Equal(matchId, resumedBody?.MatchId);
+        Assert.NotNull(resumedBody?.Snapshot);
+        var replay = resumedBody?.Events ?? Array.Empty<Envelope>();
         Assert.NotEmpty(replay);
-        Assert.Contains(replay, item => JsonRead.String(item, "type") == Msg.MatchStarted);
+        Assert.Contains(replay, item => item.Type == Msg.MatchStarted);
         long previous = 0;
         foreach (var item in replay)
         {
-            var seq = JsonRead.Long(item, "seq");
+            var seq = item.Seq ?? 0;
             Assert.True(seq > previous);
             previous = seq;
         }
@@ -198,20 +199,20 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         await using var host = PlayHost();
         var http = host.CreateClient();
         await using var lone = await Connect(host, await GodwovenClient.GuestAsync(http, "Lone"));
-        await lone.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "ranked" });
-        var cancelled = await lone.Client.CommandAsync(Msg.QueueLeave, new JsonObject());
-        Assert.True(JsonRead.Bool(cancelled.Payload, "left"));
+        await lone.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "ranked" });
+        var cancelled = await lone.Client.CommandAsync(Msg.QueueLeave, new EmptyPayload());
+        Assert.True(WireRead.Bool(cancelled.Payload, "left"));
 
         await using var winner = await Connect(host, await GodwovenClient.GuestAsync(http, "Winner"));
         await using var loser = await Connect(host, await GodwovenClient.GuestAsync(http, "Loser"));
-        await winner.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "ranked" });
-        var matched = await loser.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "ranked" });
-        var matchId = JsonRead.String(matched.Payload, "matchId");
+        await winner.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "ranked" });
+        var matched = await loser.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "ranked" });
+        var matchId = WireRead.String(matched.Payload, "matchId");
         Assert.False(string.IsNullOrWhiteSpace(matchId));
         await WaitFor(winner.Client, Msg.MatchStarted, TimeSpan.FromSeconds(10));
-        await winner.Client.CommandAsync(Msg.MatchMulligan, new JsonObject { ["cardIds"] = new JsonArray() });
-        await loser.Client.CommandAsync(Msg.MatchMulligan, new JsonObject { ["cardIds"] = new JsonArray() });
-        var forfeited = await loser.Client.CommandAsync(Msg.MatchForfeit, new JsonObject());
+        await winner.Client.CommandAsync(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() });
+        await loser.Client.CommandAsync(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() });
+        var forfeited = await loser.Client.CommandAsync(Msg.MatchForfeit, new EmptyPayload());
         Assert.Equal("result", forfeited.Kind);
         await WaitFor(winner.Client, Msg.GameOver, TimeSpan.FromSeconds(10));
 
@@ -245,21 +246,21 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         var http = host.CreateClient();
         await using var hostSeat = await Connect(host, await GodwovenClient.GuestAsync(http, "Host"));
         await using var guest = await Connect(host, await GodwovenClient.GuestAsync(http, "Guest"));
-        var missing = await guest.Client.CommandAsync(Msg.RoomJoin, new JsonObject { ["code"] = "ZZZZZZ" });
-        Assert.Equal(Err.RoomNotFound, JsonRead.String(missing.Payload, "code"));
-        var created = await hostSeat.Client.CommandAsync(Msg.RoomCreate, new JsonObject());
+        var missing = await guest.Client.CommandAsync(Msg.RoomJoin, new RoomJoinPayload { Code = "ZZZZZZ" });
+        Assert.Equal(Err.RoomNotFound, WireRead.String(missing.Payload, "code"));
+        var created = await hostSeat.Client.CommandAsync(Msg.RoomCreate, new EmptyPayload());
         Assert.Equal("result", created.Kind);
-        var code = JsonRead.String(created.Payload, "code");
+        var code = WireRead.String(created.Payload, "code");
         Assert.False(string.IsNullOrWhiteSpace(code));
-        var tooSoon = await hostSeat.Client.CommandAsync(Msg.RoomStart, new JsonObject());
-        Assert.Equal(Err.RoomFull, JsonRead.String(tooSoon.Payload, "code"));
-        var joined = await guest.Client.CommandAsync(Msg.RoomJoin, new JsonObject { ["code"] = code });
+        var tooSoon = await hostSeat.Client.CommandAsync(Msg.RoomStart, new EmptyPayload());
+        Assert.Equal(Err.RoomFull, WireRead.String(tooSoon.Payload, "code"));
+        var joined = await guest.Client.CommandAsync(Msg.RoomJoin, new RoomJoinPayload { Code = code });
         Assert.Equal("result", joined.Kind);
-        var notHost = await guest.Client.CommandAsync(Msg.RoomStart, new JsonObject());
-        Assert.Equal(Err.NotHost, JsonRead.String(notHost.Payload, "code"));
-        var started = await hostSeat.Client.CommandAsync(Msg.RoomStart, new JsonObject());
+        var notHost = await guest.Client.CommandAsync(Msg.RoomStart, new EmptyPayload());
+        Assert.Equal(Err.NotHost, WireRead.String(notHost.Payload, "code"));
+        var started = await hostSeat.Client.CommandAsync(Msg.RoomStart, new EmptyPayload());
         Assert.Equal("result", started.Kind);
-        var matchId = JsonRead.String(started.Payload, "matchId");
+        var matchId = WireRead.String(started.Payload, "matchId");
         using var play = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         await Task.WhenAll(
             ScriptedSeat.PlayUntilOver(hostSeat.Client, play.Token, TimeSpan.FromSeconds(15)),
@@ -281,15 +282,15 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         });
         var http = limited.CreateClient();
         await using var seat = await Connect(limited, await GodwovenClient.GuestAsync(http, "Burst"));
-        Assert.Equal("result", (await seat.Client.CommandAsync(Msg.QueueLeave, new JsonObject())).Kind);
-        Assert.Equal("result", (await seat.Client.CommandAsync(Msg.QueueLeave, new JsonObject())).Kind);
-        var blocked = await seat.Client.CommandAsync(Msg.QueueLeave, new JsonObject());
-        Assert.Equal(Err.RateLimited, JsonRead.String(blocked.Payload, "code"));
+        Assert.Equal("result", (await seat.Client.CommandAsync(Msg.QueueLeave, new EmptyPayload())).Kind);
+        Assert.Equal("result", (await seat.Client.CommandAsync(Msg.QueueLeave, new EmptyPayload())).Kind);
+        var blocked = await seat.Client.CommandAsync(Msg.QueueLeave, new EmptyPayload());
+        Assert.Equal(Err.RateLimited, WireRead.String(blocked.Payload, "code"));
 
         await using var sized = Host(new Dictionary<string, string?> { ["Server:MaxMessageBytes"] = "200" });
         var login = await GodwovenClient.GuestAsync(sized.CreateClient(), "Wide");
         var frames = await ReadUntil(sized, login.AccessToken, item => item.Type == Msg.SessionBye, TimeSpan.FromSeconds(5), new string('x', 400));
-        Assert.Contains(frames, item => JsonRead.String(item.Payload, "code") == Err.BadMessage);
+        Assert.Contains(frames, item => WireRead.String(item.Payload, "code") == Err.BadMessage);
         Assert.Contains(frames, item => item.Type == Msg.SessionBye);
     }
 
@@ -305,11 +306,11 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         var http = host.CreateClient();
         await using var left = await Connect(host, await GodwovenClient.GuestAsync(http, "SlowA"));
         await using var right = await Connect(host, await GodwovenClient.GuestAsync(http, "SlowB"));
-        await left.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        var matched = await right.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        var matchId = JsonRead.String(matched.Payload, "matchId");
-        await left.Client.CommandAsync(Msg.MatchMulligan, new JsonObject { ["cardIds"] = new JsonArray() });
-        await right.Client.CommandAsync(Msg.MatchMulligan, new JsonObject { ["cardIds"] = new JsonArray() });
+        await left.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        var matched = await right.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        var matchId = WireRead.String(matched.Payload, "matchId");
+        await left.Client.CommandAsync(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() });
+        await right.Client.CommandAsync(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() });
         await WaitFor(left.Client, Msg.GameOver, TimeSpan.FromSeconds(20));
         var archived = await WaitUntilArchived(host, matchId!);
         Assert.NotNull(archived.EndedAt);
@@ -323,8 +324,8 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         var http = host.CreateClient();
         await using var left = await Connect(host, await GodwovenClient.GuestAsync(http, "StopA"));
         await using var right = await Connect(host, await GodwovenClient.GuestAsync(http, "StopB"));
-        await left.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        await right.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        await left.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        await right.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         await WaitFor(left.Client, Msg.MatchStarted, TimeSpan.FromSeconds(10));
         var ready = Task.Run(async () =>
         {
@@ -359,8 +360,8 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         {
             var seat = await Connect(host, await GodwovenClient.GuestAsync(http, "Seat" + i.ToString("00")));
             seats.Add(seat);
-            var joined = await seat.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-            var matchId = JsonRead.String(joined.Payload, "matchId");
+            var joined = await seat.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+            var matchId = WireRead.String(joined.Payload, "matchId");
             if (!string.IsNullOrWhiteSpace(matchId)) matchIds.Add(matchId!);
         }
         Assert.Equal(20, matchIds.Count);
@@ -384,14 +385,14 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         var http = host.CreateClient();
         await using var aria = await Connect(host, await GodwovenClient.GuestAsync(http, "Aria"));
         await using var bryn = await Connect(host, await GodwovenClient.GuestAsync(http, "Bryn"));
-        await aria.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        await bryn.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        Assert.Equal("result", (await aria.Client.CommandAsync(Msg.MatchForfeit, new JsonObject())).Kind);
+        await aria.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        await bryn.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        Assert.Equal("result", (await aria.Client.CommandAsync(Msg.MatchForfeit, new EmptyPayload())).Kind);
         await WaitFor(bryn.Client, Msg.RematchTimeout, TimeSpan.FromSeconds(5));
         var timedOut = bryn.Client.History.Last(item => item.Type == Msg.RematchTimeout);
-        Assert.Equal("timeout", JsonRead.String(timedOut.Payload, "reason"));
-        var late = await aria.Client.CommandAsync(Msg.MatchRematch, new JsonObject());
-        Assert.Equal(Err.Phase, JsonRead.String(late.Payload, "code"));
+        Assert.Equal("timeout", WireRead.String(timedOut.Payload, "reason"));
+        var late = await aria.Client.CommandAsync(Msg.MatchRematch, new EmptyPayload());
+        Assert.Equal(Err.Phase, WireRead.String(late.Payload, "code"));
     }
 
     [Fact]
@@ -401,17 +402,17 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         var http = host.CreateClient();
         await using var aria = await Connect(host, await GodwovenClient.GuestAsync(http, "Aria"));
         await using var bryn = await Connect(host, await GodwovenClient.GuestAsync(http, "Bryn"));
-        await aria.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        var matched = await bryn.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        var firstId = JsonRead.String(matched.Payload, "matchId");
-        Assert.Equal("result", (await aria.Client.CommandAsync(Msg.MatchConcede, new JsonObject())).Kind);
+        await aria.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        var matched = await bryn.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        var firstId = WireRead.String(matched.Payload, "matchId");
+        Assert.Equal("result", (await aria.Client.CommandAsync(Msg.MatchConcede, new EmptyPayload())).Kind);
         await WaitFor(bryn.Client, Msg.GameOver, TimeSpan.FromSeconds(10));
 
-        Assert.True(JsonRead.Bool((await aria.Client.CommandAsync(Msg.MatchRematch, new JsonObject())).Payload, "waiting"));
-        var again = await bryn.Client.CommandAsync(Msg.MatchRematch, new JsonObject());
-        var secondId = JsonRead.String(again.Payload, "matchId");
+        Assert.True(WireRead.Bool((await aria.Client.CommandAsync(Msg.MatchRematch, new EmptyPayload())).Payload, "waiting"));
+        var again = await bryn.Client.CommandAsync(Msg.MatchRematch, new EmptyPayload());
+        var secondId = WireRead.String(again.Payload, "matchId");
         Assert.NotEqual(firstId, secondId);
-        Assert.Equal("result", (await bryn.Client.CommandAsync(Msg.MatchLeave, new JsonObject())).Kind);
+        Assert.Equal("result", (await bryn.Client.CommandAsync(Msg.MatchLeave, new EmptyPayload())).Kind);
         Envelope? left = null;
         for (var i = 0; i < 50 && left == null; i++)
         {
@@ -419,14 +420,14 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
             if (left == null) await Task.Delay(100);
         }
         Assert.NotNull(left);
-        Assert.Equal("leave", JsonRead.String(left!.Payload, "reason"));
-        Assert.Equal("a", JsonRead.String(left.Payload, "winnerSeat"));
+        Assert.Equal("leave", WireRead.String(left!.Payload, "reason"));
+        Assert.Equal("a", WireRead.String(left.Payload, "winnerSeat"));
 
-        var queued = await aria.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        var queued = await aria.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         Assert.Equal("result", queued.Kind);
-        Assert.True(JsonRead.Bool(queued.Payload, "queued"));
-        var repaired = await bryn.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
-        Assert.False(string.IsNullOrWhiteSpace(JsonRead.String(repaired.Payload, "matchId")));
+        Assert.True(WireRead.Bool(queued.Payload, "queued"));
+        var repaired = await bryn.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        Assert.False(string.IsNullOrWhiteSpace(WireRead.String(repaired.Payload, "matchId")));
     }
 
     PostgresHost PlayHost() => Host(null);
@@ -496,14 +497,14 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         throw new TimeoutException("Did not observe " + type + ".");
     }
 
-    static async Task<JsonNode> WaitPrompt(GodwovenClient client, string phase)
+    static async Task<JsonElement> WaitPrompt(GodwovenClient client, string phase)
     {
         var deadline = DateTime.UtcNow.AddSeconds(10);
         while (DateTime.UtcNow < deadline)
         {
             var prompt = client.History.LastOrDefault(item =>
-                item.Type == Msg.MatchPrompt && JsonRead.String(item.Payload, "phase") == phase);
-            if (prompt?.Payload != null) return prompt.Payload;
+                item.Type == Msg.MatchPrompt && WireRead.String(item.Payload, "phase") == phase);
+            if (prompt?.Payload is { } payload) return payload;
             await Task.Delay(20);
         }
         throw new TimeoutException("No " + phase + " prompt.");

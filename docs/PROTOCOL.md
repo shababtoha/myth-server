@@ -2,7 +2,7 @@
 
 Version **1**. Transport is a WebSocket of UTF-8 JSON text frames. The server is authoritative: a client sends intents, and the server answers with results and a sequenced event log. A client never sends board state, and the server never applies a client's claim about power, energy, lanes, or glory.
 
-The shared C# shapes live in `src/Godwoven.Protocol`. This document is the contract a Unity client can implement against.
+The shared C# shapes live in `Yggdrasil.Protocol` (`external/yggdrasil`). This document is the contract a Unity client can implement against. Read a payload with `Envelope.ReadPayload<T>()`.
 
 ## Envelope
 
@@ -385,4 +385,4 @@ CORS allows any origin so a local Unity editor can call the guest endpoint. Put 
 - Reconnect: store the last applied `seq`, open a new socket with the same token, `session.resume` with that `afterSeq`, and dedupe.
 - Show `payload.message` from errors. Do not infer a new board from a rejected command.
 
-The server loads the client's authored card assets into the same `CardRules` types. Collection, chests, and the meta profile stay on the client until a separate service exists. The message names and envelopes live in `Godwoven.Protocol`, which has no ASP.NET dependency, so that contract can move into a shared library without the host.
+The server loads the authored card assets through `Yggdrasil.Catalog` into the same `CardRules` types. Collection, chests, and the meta profile stay on the client until a separate service exists. Message names, error codes, and payload DTOs live in `Yggdrasil.Protocol`. New wire messages are added there, not copied into this server.

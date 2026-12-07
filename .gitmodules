@@ -1,0 +1,3 @@
+[submodule "external/yggdrasil"]
+	path = external/yggdrasil
+	url = https://github.com/shababtoha/yggdrasil.git

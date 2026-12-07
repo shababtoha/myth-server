@@ -2,10 +2,9 @@ using System.Collections.Concurrent;
 using System.Net.Http.Json;
 using System.Net.WebSockets;
 using System.Text;
-using System.Text.Json.Nodes;
 using System.Threading.Channels;
-using Godwoven.Protocol;
-using Wire = Godwoven.Protocol.Protocol;
+using Yggdrasil.Protocol;
+using Wire = Yggdrasil.Protocol.Protocol;
 
 namespace Godwoven.Client;
 
@@ -40,15 +39,15 @@ public sealed class GodwovenClient : IAsyncDisposable
 
     public static async Task<GuestLogin> GuestAsync(HttpClient http, string displayName, CancellationToken cancellationToken = default)
     {
-        using var response = await http.PostAsJsonAsync("/v1/auth/guest", new { displayName }, cancellationToken);
+        using var response = await http.PostAsJsonAsync("/v1/auth/guest", new GuestAuthRequest { DisplayName = displayName }, ProtocolJsonContext.Default.GuestAuthRequest, cancellationToken);
         response.EnsureSuccessStatusCode();
-        var body = await response.Content.ReadFromJsonAsync<JsonObject>(Wire.Json, cancellationToken)
+        var body = await response.Content.ReadFromJsonAsync(ProtocolJsonContext.Default.GuestAuthResponse, cancellationToken)
                    ?? throw new InvalidOperationException("Guest login returned an empty body.");
         return new GuestLogin
         {
-            AccessToken = JsonRead.String(body, "accessToken") ?? throw new InvalidOperationException("Guest login omitted the token."),
-            PlayerId = JsonRead.String(body, "playerId") ?? "",
-            DisplayName = JsonRead.String(body, "displayName") ?? displayName
+            AccessToken = body.AccessToken ?? throw new InvalidOperationException("Guest login omitted the token."),
+            PlayerId = body.PlayerId ?? "",
+            DisplayName = body.DisplayName ?? displayName
         };
     }
 
@@ -70,28 +69,20 @@ public sealed class GodwovenClient : IAsyncDisposable
         {
             if (envelope.Type == Msg.SessionWelcome) return;
             if (envelope.Kind == "error")
-                throw new InvalidOperationException(JsonRead.String(envelope.Payload, "message") ?? "Connection rejected.");
+                throw new InvalidOperationException(envelope.ReadPayload<ErrorPayload>()?.Message ?? "Connection rejected.");
         }
     }
 
-    public async Task<Envelope> CommandAsync(string type, JsonNode? payload, CancellationToken cancellationToken = default, TimeSpan? timeout = null)
+    public Task<Envelope> CommandAsync<T>(string type, T payload, CancellationToken cancellationToken = default, TimeSpan? timeout = null)
     {
         if (_socket == null) throw new InvalidOperationException("Connect before sending commands.");
-        var command = Envelope.Command(type, payload);
-        var waiter = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pending[command.Id!] = waiter;
-        await SendAsync(command, cancellationToken);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        linked.CancelAfter(timeout ?? TimeSpan.FromSeconds(10));
-        try
-        {
-            return await waiter.Task.WaitAsync(linked.Token);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            _pending.TryRemove(command.Id!, out _);
-            throw new TimeoutException("No result for " + type + ".");
-        }
+        return SendAndWaitAsync(Envelope.Command(type, payload), cancellationToken, timeout);
+    }
+
+    public Task<Envelope> SendCommandAsync(Envelope command, CancellationToken cancellationToken = default, TimeSpan? timeout = null)
+    {
+        if (_socket == null) throw new InvalidOperationException("Connect before sending commands.");
+        return SendAndWaitAsync(command, cancellationToken, timeout);
     }
 
     public async ValueTask DisposeAsync()
@@ -107,6 +98,24 @@ public sealed class GodwovenClient : IAsyncDisposable
         _events.Writer.TryComplete();
         try { _send.Dispose(); } catch (ObjectDisposedException) { }
         try { _lifetime?.Dispose(); } catch (ObjectDisposedException) { }
+    }
+
+    async Task<Envelope> SendAndWaitAsync(Envelope command, CancellationToken cancellationToken, TimeSpan? timeout)
+    {
+        var waiter = new TaskCompletionSource<Envelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pending[command.Id!] = waiter;
+        await SendAsync(command, cancellationToken);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        linked.CancelAfter(timeout ?? TimeSpan.FromSeconds(10));
+        try
+        {
+            return await waiter.Task.WaitAsync(linked.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _pending.TryRemove(command.Id!, out _);
+            throw new TimeoutException("No result for " + command.Type + ".");
+        }
     }
 
     async Task ReceiveLoop(WebSocket socket, CancellationToken cancellationToken)
@@ -131,7 +140,7 @@ public sealed class GodwovenClient : IAsyncDisposable
                 if (envelope == null) continue;
                 if (envelope.Type == Msg.SessionPing)
                 {
-                    var pong = Envelope.Command(Msg.SessionPong, new JsonObject { ["nonce"] = JsonRead.String(envelope.Payload, "nonce") });
+                    var pong = Envelope.Command(Msg.SessionPong, new PongPayload { Nonce = envelope.ReadPayload<PingPayload>()?.Nonce });
                     _ = SendAsync(pong, cancellationToken);
                     continue;
                 }

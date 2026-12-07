@@ -1,6 +1,5 @@
+using System.Text.Json;
 using System.Threading.Channels;
-using Godwoven.Protocol;
-using Codec = Godwoven.Protocol.Protocol;
 using Godwoven.Server.Auth;
 using Godwoven.Server.Matchmaking;
 using Godwoven.Server.Observability;
@@ -8,15 +7,16 @@ using Godwoven.Server.Rooms;
 using Godwoven.Persistence;
 using Godwoven.Server.Stores;
 using Microsoft.Extensions.Options;
-using System.Text.Json.Nodes;
+using Yggdrasil.Protocol;
+using Codec = Yggdrasil.Protocol.Protocol;
 
 namespace Godwoven.Server.Matches;
 
 public interface IGameCoordinator
 {
     Task<PlayerRecord> AuthenticateAsync(TokenIdentity identity, CancellationToken cancellationToken = default);
-    JsonObject Welcome(string playerId);
-    Task<Envelope> CommandAsync(PlayerRecord player, string type, string id, JsonNode? payload, ChannelWriter<Envelope> sink, CancellationToken ct);
+    WelcomePayload Welcome(string playerId);
+    Task<Envelope> CommandAsync(PlayerRecord player, string type, string id, JsonElement? payload, ChannelWriter<Envelope> sink, CancellationToken ct);
     Task DisconnectedAsync(string playerId);
     Task SweepAsync();
     Task RebindAsync(string playerId, ChannelWriter<Envelope> sink, CancellationToken ct);
@@ -92,27 +92,27 @@ public sealed class GameCoordinator : IGameCoordinator
         return player;
     }
 
-    public JsonObject Welcome(string playerId)
+    public WelcomePayload Welcome(string playerId)
     {
         lock (_gate)
         {
             var presence = Require(playerId);
-            return new JsonObject
+            return new WelcomePayload
             {
-                ["playerId"] = presence.Player.Id,
-                ["displayName"] = presence.Player.DisplayName,
-                ["rating"] = presence.Player.Rating,
-                ["protocol"] = Codec.Version,
-                ["heartbeatSeconds"] = _options.HeartbeatIntervalSeconds,
-                ["matchId"] = presence.MatchId,
-                ["rematchMatchId"] = presence.RematchId,
-                ["roomCode"] = presence.RoomCode,
-                ["queued"] = presence.QueueMode
+                PlayerId = presence.Player.Id,
+                DisplayName = presence.Player.DisplayName,
+                Rating = presence.Player.Rating,
+                Protocol = Codec.Version,
+                HeartbeatSeconds = _options.HeartbeatIntervalSeconds,
+                MatchId = presence.MatchId,
+                RematchMatchId = presence.RematchId,
+                RoomCode = presence.RoomCode,
+                Queued = presence.QueueMode
             };
         }
     }
 
-    public async Task<Envelope> CommandAsync(PlayerRecord player, string type, string id, JsonNode? payload, ChannelWriter<Envelope> sink, CancellationToken ct)
+    public async Task<Envelope> CommandAsync(PlayerRecord player, string type, string id, JsonElement? payload, ChannelWriter<Envelope> sink, CancellationToken ct)
     {
         if (_metrics.Draining) return Envelope.Error(id, Err.Draining, "The server is shutting down.");
         Bind(player.Id, sink);
@@ -120,13 +120,13 @@ public sealed class GameCoordinator : IGameCoordinator
         {
             var result = type switch
             {
-                Msg.SessionPing => Envelope.Result(id, Msg.SessionPong, new JsonObject { ["nonce"] = JsonRead.String(payload, "nonce") }),
-                Msg.SessionPong => Envelope.Result(id, Msg.SessionPong, new JsonObject { ["ok"] = true }),
+                Msg.SessionPing => Envelope.Result(id, Msg.SessionPong, new PongPayload { Nonce = Body<PingPayload>(payload)?.Nonce }),
+                Msg.SessionPong => Envelope.Result(id, Msg.SessionPong, new PongPayload { Ok = true }),
                 Msg.SessionResume => await ResumeAsync(player.Id, id, payload, sink, ct),
-                Msg.QueueJoin => await JoinQueueAsync(player, id, JsonRead.String(payload, "mode"), sink, ct),
+                Msg.QueueJoin => await JoinQueueAsync(player, id, Body<QueueJoinPayload>(payload)?.Mode, sink, ct),
                 Msg.QueueLeave => LeaveQueue(player.Id, id),
                 Msg.RoomCreate => CreateRoom(player, id),
-                Msg.RoomJoin => JoinRoom(player, id, JsonRead.String(payload, "code") ?? ""),
+                Msg.RoomJoin => JoinRoom(player, id, Body<RoomJoinPayload>(payload)?.Code ?? ""),
                 Msg.RoomLeave => LeaveRoom(player.Id, id),
                 Msg.RoomStart => await StartRoomAsync(player, id, sink, ct),
                 Msg.MatchRematch => await RematchAsync(player, id, ct),
@@ -138,7 +138,7 @@ public sealed class GameCoordinator : IGameCoordinator
             };
             if (result.Kind == "error")
             {
-                var code = JsonRead.String(result.Payload, "code") ?? Err.Illegal;
+                var code = result.ReadPayload<ErrorPayload>()?.Code ?? Err.Illegal;
                 _metrics.CommandRejected(code);
                 _logger.LogDebug("Rejected {Type} for {PlayerId}: {Code}", type, player.Id, code);
             }
@@ -180,8 +180,8 @@ public sealed class GameCoordinator : IGameCoordinator
                 if (otherId != null && _presence.TryGetValue(otherId, out var other))
                 {
                     if (remaining == null) other.RoomCode = null;
-                    var payload = remaining == null
-                        ? new JsonObject { ["closed"] = true, ["code"] = roomCode }
+                    RoomState payload = remaining == null
+                        ? new RoomState { Closed = true, Code = roomCode }
                         : RoomPayload(remaining);
                     other.Sink?.TryWrite(Envelope.Event(Msg.RoomUpdated, payload));
                 }
@@ -222,12 +222,12 @@ public sealed class GameCoordinator : IGameCoordinator
             presence.QueueMode = Matchmaker.Normalize(mode);
             _metrics.QueueDepth(_matchmaker.Count());
             if (pairing == null)
-                return Envelope.Result(id, Msg.QueueJoin, new JsonObject { ["queued"] = true, ["mode"] = presence.QueueMode });
+                return Envelope.Result(id, Msg.QueueJoin, new QueueResult { Queued = true, Mode = presence.QueueMode });
             presence.QueueMode = null;
             PresenceOf(pairing.First.Player.Id).QueueMode = null;
         }
         var matchId = await BeginMatchAsync(pairing!.First.Player, pairing.Second.Player, pairing.Mode, ct);
-        return Envelope.Result(id, Msg.QueueJoin, new JsonObject { ["queued"] = false, ["matched"] = true, ["matchId"] = matchId, ["mode"] = pairing.Mode }, matchId);
+        return Envelope.Result(id, Msg.QueueJoin, new QueueResult { Queued = false, Matched = true, MatchId = matchId, Mode = pairing.Mode }, matchId);
     }
 
     Envelope LeaveQueue(string playerId, string id)
@@ -238,7 +238,7 @@ public sealed class GameCoordinator : IGameCoordinator
             var left = _matchmaker.Leave(playerId);
             presence.QueueMode = null;
             _metrics.QueueDepth(_matchmaker.Count());
-            return Envelope.Result(id, Msg.QueueLeave, new JsonObject { ["left"] = left });
+            return Envelope.Result(id, Msg.QueueLeave, new LeaveResult { Left = left });
         }
     }
 
@@ -296,12 +296,12 @@ public sealed class GameCoordinator : IGameCoordinator
             if (otherId != null && _presence.TryGetValue(otherId, out var other))
             {
                 if (remaining == null) other.RoomCode = null;
-                var note = remaining == null
-                    ? new JsonObject { ["closed"] = true, ["code"] = room?.Code }
+                RoomState note = remaining == null
+                    ? new RoomState { Closed = true, Code = room?.Code }
                     : RoomPayload(remaining);
                 other.Sink?.TryWrite(Envelope.Event(Msg.RoomUpdated, note));
             }
-            return Envelope.Result(id, Msg.RoomLeave, new JsonObject { ["left"] = true });
+            return Envelope.Result(id, Msg.RoomLeave, new LeaveResult { Left = true });
         }
     }
 
@@ -323,10 +323,10 @@ public sealed class GameCoordinator : IGameCoordinator
             Require(guest.Id).RoomCode = null;
         }
         var matchId = await BeginMatchAsync(player, guest!, "private", ct);
-        return Envelope.Result(id, Msg.RoomStart, new JsonObject { ["matchId"] = matchId, ["mode"] = "private" }, matchId);
+        return Envelope.Result(id, Msg.RoomStart, new RoomStartResult { MatchId = matchId, Mode = "private" }, matchId);
     }
 
-    async Task<Envelope> MatchCommandAsync(string playerId, string type, string id, JsonNode? payload, CancellationToken ct)
+    async Task<Envelope> MatchCommandAsync(string playerId, string type, string id, JsonElement? payload, CancellationToken ct)
     {
         MatchActor? match;
         lock (_gate)
@@ -337,10 +337,10 @@ public sealed class GameCoordinator : IGameCoordinator
         }
         var step = await match.CommandAsync(playerId, type, payload, ct);
         if (!step.Ok) return Envelope.Error(id, step.ErrorCode, step.ErrorMessage, match.Id);
-        return Envelope.Result(id, type, new JsonObject { ["accepted"] = true }, match.Id);
+        return Envelope.Result(id, type, new AcceptedPayload { Accepted = true }, match.Id);
     }
 
-    async Task<Envelope> LeaveOrConcedeAsync(PlayerRecord player, string type, string id, JsonNode? payload, CancellationToken ct)
+    async Task<Envelope> LeaveOrConcedeAsync(PlayerRecord player, string type, string id, JsonElement? payload, CancellationToken ct)
     {
         string? rematchId;
         lock (_gate)
@@ -353,7 +353,7 @@ public sealed class GameCoordinator : IGameCoordinator
         if (rematchId != null)
         {
             CloseRematch(rematchId, type == Msg.MatchConcede ? "concede" : "left", player.Id);
-            return Envelope.Result(id, type, new JsonObject { ["accepted"] = true, ["rematch"] = false }, rematchId);
+            return Envelope.Result(id, type, new AcceptedPayload { Accepted = true, Rematch = false }, rematchId);
         }
         return await MatchCommandAsync(player.Id, type, id, payload, ct);
     }
@@ -377,23 +377,23 @@ public sealed class GameCoordinator : IGameCoordinator
             if (seatA) offer.FirstAccepted = true;
             else offer.SecondAccepted = true;
             var both = offer.FirstAccepted && offer.SecondAccepted;
-            Notify(offer, Msg.RematchRequested, new JsonObject
+            Notify(offer, Msg.RematchRequested, new RematchNotice
             {
-                ["matchId"] = offer.MatchId,
-                ["seat"] = seatA ? "a" : "b",
-                ["playerId"] = player.Id,
-                ["displayName"] = player.DisplayName,
-                ["name"] = player.DisplayName,
-                ["expiresAt"] = offer.ExpiresAt.ToString("O")
+                MatchId = offer.MatchId,
+                Seat = seatA ? "a" : "b",
+                PlayerId = player.Id,
+                DisplayName = player.DisplayName,
+                Name = player.DisplayName,
+                ExpiresAt = offer.ExpiresAt.ToString("O")
             });
             if (!both)
             {
-                return Envelope.Result(id, Msg.MatchRematch, new JsonObject
+                return Envelope.Result(id, Msg.MatchRematch, new RematchAcceptResult
                 {
-                    ["accepted"] = true,
-                    ["waiting"] = true,
-                    ["matchId"] = offer.MatchId,
-                    ["expiresAt"] = offer.ExpiresAt.ToString("O")
+                    Accepted = true,
+                    Waiting = true,
+                    MatchId = offer.MatchId,
+                    ExpiresAt = offer.ExpiresAt.ToString("O")
                 }, offer.MatchId);
             }
             offer.Closed = true;
@@ -407,17 +407,17 @@ public sealed class GameCoordinator : IGameCoordinator
             previous = offer.MatchId;
         }
         var matchId = await BeginMatchAsync(first!, second!, mode!, ct, previous);
-        return Envelope.Result(id, Msg.MatchRematch, new JsonObject
+        return Envelope.Result(id, Msg.MatchRematch, new RematchAcceptResult
         {
-            ["accepted"] = true,
-            ["waiting"] = false,
-            ["matched"] = true,
-            ["matchId"] = matchId,
-            ["previousMatchId"] = previous
+            Accepted = true,
+            Waiting = false,
+            Matched = true,
+            MatchId = matchId,
+            PreviousMatchId = previous
         }, matchId);
     }
 
-    async Task<Envelope> ResumeAsync(string playerId, string id, JsonNode? payload, ChannelWriter<Envelope> sink, CancellationToken ct)
+    async Task<Envelope> ResumeAsync(string playerId, string id, JsonElement? payload, ChannelWriter<Envelope> sink, CancellationToken ct)
     {
         MatchActor? match;
         lock (_gate)
@@ -427,28 +427,15 @@ public sealed class GameCoordinator : IGameCoordinator
             if (presence.MatchId == null || !_matches.TryGetValue(presence.MatchId, out match))
                 return Envelope.Error(id, Err.NotInMatch, "You have no match to resume.");
         }
-        var after = JsonRead.Long(payload, "afterSeq");
+        var after = Body<ResumeCommand>(payload)?.AfterSeq ?? 0;
         var attached = await match.AttachAsync(playerId, after, sink, ct);
-        var events = new JsonArray();
-        foreach (var envelope in attached.Events)
+        return Envelope.Result(id, Msg.SessionResume, new ResumeResult
         {
-            events.Add(new JsonObject
-            {
-                ["v"] = envelope.V,
-                ["kind"] = envelope.Kind,
-                ["type"] = envelope.Type,
-                ["seq"] = envelope.Seq,
-                ["matchId"] = envelope.MatchId,
-                ["payload"] = envelope.Payload
-            });
-        }
-        return Envelope.Result(id, Msg.SessionResume, new JsonObject
-        {
-            ["matchId"] = match.Id,
-            ["yourSeat"] = attached.Seat,
-            ["currentSeq"] = attached.CurrentSeq,
-            ["snapshot"] = attached.Snapshot,
-            ["events"] = events
+            MatchId = match.Id,
+            YourSeat = attached.Seat,
+            CurrentSeq = attached.CurrentSeq,
+            Snapshot = attached.Snapshot,
+            Events = attached.Events.ToArray()
         }, match.Id);
     }
 
@@ -497,22 +484,18 @@ public sealed class GameCoordinator : IGameCoordinator
             var self = playerId == first.Id ? first : second;
             var other = playerId == first.Id ? second : first;
             var type = mode == "private" ? Msg.RoomStarted : Msg.QueueMatched;
-            var body = new JsonObject
+            return Envelope.Event(type, new QueueMatchedPayload
             {
-                ["matchId"] = id,
-                ["mode"] = mode,
-                ["yourSeat"] = seat,
-                ["yourName"] = self.DisplayName,
-                ["opponentName"] = other.DisplayName,
-                ["opponent"] = new JsonObject { ["playerId"] = other.Id, ["displayName"] = other.DisplayName, ["name"] = other.DisplayName },
-                ["you"] = new JsonObject { ["playerId"] = self.Id, ["displayName"] = self.DisplayName, ["name"] = self.DisplayName }
-            };
-            if (previousMatchId != null)
-            {
-                body["rematch"] = true;
-                body["previousMatchId"] = previousMatchId;
-            }
-            return Envelope.Event(type, body);
+                MatchId = id,
+                Mode = mode,
+                YourSeat = seat,
+                YourName = self.DisplayName,
+                OpponentName = other.DisplayName,
+                Opponent = Person(other),
+                You = Person(self),
+                Rematch = previousMatchId == null ? null : true,
+                PreviousMatchId = previousMatchId
+            });
         }, ct);
         await actor.StartAsync(ct);
         _ = ObserveEnd(actor);
@@ -669,35 +652,45 @@ public sealed class GameCoordinator : IGameCoordinator
                 seat = "b";
                 name = offer.Second.DisplayName;
             }
-            var note = new JsonObject { ["matchId"] = matchId, ["reason"] = reason };
-            if (seat != null)
+            Notify(offer, type, new RematchNotice
             {
-                note["seat"] = seat;
-                note["playerId"] = byPlayerId;
-                note["displayName"] = name;
-                note["name"] = name;
-            }
-            Notify(offer, type, note);
+                MatchId = matchId,
+                Reason = reason,
+                Seat = seat,
+                PlayerId = seat == null ? null : byPlayerId,
+                DisplayName = name,
+                Name = name
+            });
         }
     }
 
-    void Notify(RematchOffer offer, string type, JsonObject payload)
+    void Notify<T>(RematchOffer offer, string type, T payload)
     {
         Send(offer.First.Id, type, payload);
         Send(offer.Second.Id, type, payload);
     }
 
-    void Send(string playerId, string type, JsonNode payload)
+    void Send<T>(string playerId, string type, T payload)
     {
         if (_presence.TryGetValue(playerId, out var presence))
-            presence.Sink?.TryWrite(Envelope.Event(type, payload.DeepClone()));
+            presence.Sink?.TryWrite(Envelope.Event(type, payload));
     }
 
-    static JsonObject RoomPayload(FriendRoom room) => new()
+    static RoomState RoomPayload(FriendRoom room) => new()
     {
-        ["roomId"] = room.Id,
-        ["code"] = room.Code,
-        ["host"] = new JsonObject { ["playerId"] = room.Host.Id, ["displayName"] = room.Host.DisplayName, ["name"] = room.Host.DisplayName },
-        ["guest"] = room.Guest == null ? null : new JsonObject { ["playerId"] = room.Guest.Id, ["displayName"] = room.Guest.DisplayName, ["name"] = room.Guest.DisplayName }
+        RoomId = room.Id,
+        Code = room.Code,
+        Host = Person(room.Host),
+        Guest = room.Guest == null ? null : Person(room.Guest)
     };
+
+    static PlayerRef Person(PlayerRecord player) =>
+        new() { PlayerId = player.Id, DisplayName = player.DisplayName, Name = player.DisplayName };
+
+    static T? Body<T>(JsonElement? payload) where T : class
+    {
+        if (payload is not { } element) return null;
+        if (element.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return null;
+        return ProtocolJson.Read<T>(element);
+    }
 }

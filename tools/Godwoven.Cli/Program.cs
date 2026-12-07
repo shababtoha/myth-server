@@ -1,6 +1,5 @@
-using System.Text.Json.Nodes;
 using Godwoven.Client;
-using Godwoven.Protocol;
+using Yggdrasil.Protocol;
 
 var url = "http://localhost:8080";
 var mode = "casual";
@@ -42,22 +41,22 @@ Console.WriteLine($"Connected {left.DisplayName} and {right.DisplayName} to {htt
 
 if (string.Equals(mode, "friend", StringComparison.OrdinalIgnoreCase))
 {
-    var created = await seatA.CommandAsync(Msg.RoomCreate, new JsonObject(), cts.Token);
-    var code = JsonRead.String(created.Payload, "code") ?? throw new InvalidOperationException("Room create returned no code.");
+    var created = await seatA.CommandAsync(Msg.RoomCreate, new EmptyPayload(), cts.Token);
+    var code = created.ReadPayload<RoomState>()?.Code ?? throw new InvalidOperationException("Room create returned no code.");
     Console.WriteLine($"Friend room {code}.");
-    var joined = await seatB.CommandAsync(Msg.RoomJoin, new JsonObject { ["code"] = code }, cts.Token);
-    if (joined.Kind == "error") throw new InvalidOperationException(JsonRead.String(joined.Payload, "message"));
-    var started = await seatA.CommandAsync(Msg.RoomStart, new JsonObject(), cts.Token);
-    if (started.Kind == "error") throw new InvalidOperationException(JsonRead.String(started.Payload, "message"));
-    Console.WriteLine($"Match {JsonRead.String(started.Payload, "matchId")} started.");
+    var joined = await seatB.CommandAsync(Msg.RoomJoin, new RoomJoinPayload { Code = code }, cts.Token);
+    if (joined.Kind == "error") throw new InvalidOperationException(joined.ReadPayload<ErrorPayload>()?.Message);
+    var started = await seatA.CommandAsync(Msg.RoomStart, new EmptyPayload(), cts.Token);
+    if (started.Kind == "error") throw new InvalidOperationException(started.ReadPayload<ErrorPayload>()?.Message);
+    Console.WriteLine($"Match {started.ReadPayload<RoomStartResult>()?.MatchId} started.");
 }
 else
 {
-    await seatA.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = mode == "session" ? "casual" : mode }, cts.Token);
-    var matched = await seatB.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = mode == "session" ? "casual" : mode }, cts.Token);
-    if (matched.Kind == "error") throw new InvalidOperationException(JsonRead.String(matched.Payload, "message"));
     var queuedMode = string.Equals(mode, "session", StringComparison.OrdinalIgnoreCase) ? "casual" : mode;
-    Console.WriteLine($"Queued {queuedMode}. Match {JsonRead.String(matched.Payload, "matchId")}.");
+    await seatA.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = queuedMode }, cts.Token);
+    var matched = await seatB.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = queuedMode }, cts.Token);
+    if (matched.Kind == "error") throw new InvalidOperationException(matched.ReadPayload<ErrorPayload>()?.Message);
+    Console.WriteLine($"Queued {queuedMode}. Match {matched.ReadPayload<QueueResult>()?.MatchId}.");
 }
 
 var playA = ScriptedSeat.PlayUntilOver(seatA, cts.Token);
@@ -70,53 +69,56 @@ if (over == null)
     return 1;
 }
 var firstId = over.MatchId;
-var startedView = seatA.History.First(item => item.Type == Msg.MatchStarted);
-if (JsonRead.String(startedView.Payload, "yourName") != "Aria" || JsonRead.String(startedView.Payload, "opponentName") != "Bryn")
+var startedView = seatA.History.First(item => item.Type == Msg.MatchStarted).ReadPayload<MatchStartedPayload>();
+if (startedView?.YourName != "Aria" || startedView.OpponentName != "Bryn")
 {
     Console.Error.WriteLine("match.started did not carry yourName and opponentName.");
     return 1;
 }
-Console.WriteLine($"Game over. Outcome {JsonRead.String(over.Payload, "outcome")}, winner {JsonRead.String(over.Payload, "winnerSeat") ?? "none"}, reason {JsonRead.String(over.Payload, "reason")}.");
+var finished = over.ReadPayload<GameOverPayload>();
+Console.WriteLine($"Game over. Outcome {finished?.Outcome}, winner {finished?.WinnerSeat ?? "none"}, reason {finished?.Reason}.");
 
 if (!string.Equals(mode, "session", StringComparison.OrdinalIgnoreCase)) return 0;
 
-var waiting = await seatA.CommandAsync(Msg.MatchRematch, new JsonObject(), cts.Token);
-if (waiting.Kind == "error") throw new InvalidOperationException(JsonRead.String(waiting.Payload, "message"));
-var again = await seatB.CommandAsync(Msg.MatchRematch, new JsonObject(), cts.Token);
-if (!JsonRead.Bool(again.Payload, "matched"))
+var waiting = await seatA.CommandAsync(Msg.MatchRematch, new EmptyPayload(), cts.Token);
+if (waiting.Kind == "error") throw new InvalidOperationException(waiting.ReadPayload<ErrorPayload>()?.Message);
+var again = await seatB.CommandAsync(Msg.MatchRematch, new EmptyPayload(), cts.Token);
+var rematch = again.ReadPayload<RematchAcceptResult>();
+if (rematch?.Matched != true)
 {
     Console.Error.WriteLine("The rematch did not start.");
     return 1;
 }
-var secondId = JsonRead.String(again.Payload, "matchId");
+var secondId = rematch.MatchId;
 if (string.IsNullOrEmpty(secondId) || secondId == firstId)
 {
     Console.Error.WriteLine("The rematch reused the finished match id.");
     return 1;
 }
 Console.WriteLine($"Rematch {secondId}.");
-var quit = await seatB.CommandAsync(Msg.MatchLeave, new JsonObject(), cts.Token);
-if (quit.Kind == "error") throw new InvalidOperationException(JsonRead.String(quit.Payload, "message"));
+var quit = await seatB.CommandAsync(Msg.MatchLeave, new EmptyPayload(), cts.Token);
+if (quit.Kind == "error") throw new InvalidOperationException(quit.ReadPayload<ErrorPayload>()?.Message);
 var told = await WaitFor(seatA, item => item.Type == Msg.GameOver && item.MatchId == secondId, cts.Token);
-if (JsonRead.String(told.Payload, "reason") != "leave")
+if (told.ReadPayload<GameOverPayload>()?.Reason != "leave")
 {
     Console.Error.WriteLine("The opponent was not told that Bryn quit.");
     return 1;
 }
-var requeued = await seatA.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" }, cts.Token);
+var requeued = await seatA.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" }, cts.Token);
 if (requeued.Kind == "error")
 {
-    Console.Error.WriteLine("queue.join failed after the match was left: " + JsonRead.String(requeued.Payload, "message"));
+    Console.Error.WriteLine("queue.join failed after the match was left: " + requeued.ReadPayload<ErrorPayload>()?.Message);
     return 1;
 }
-var repaired = await seatB.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" }, cts.Token);
-if (string.IsNullOrWhiteSpace(JsonRead.String(repaired.Payload, "matchId")))
+var repaired = await seatB.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" }, cts.Token);
+var repairedId = repaired.ReadPayload<QueueResult>()?.MatchId;
+if (string.IsNullOrWhiteSpace(repairedId))
 {
     Console.Error.WriteLine("The two guests did not pair again after quitting.");
     return 1;
 }
-Console.WriteLine($"Queued again. Match {JsonRead.String(repaired.Payload, "matchId")}.");
-await seatA.CommandAsync(Msg.MatchLeave, new JsonObject(), cts.Token);
+Console.WriteLine($"Queued again. Match {repairedId}.");
+await seatA.CommandAsync(Msg.MatchLeave, new EmptyPayload(), cts.Token);
 return 0;
 
 static async Task<Envelope> WaitFor(GodwovenClient client, Func<Envelope, bool> match, CancellationToken cancellationToken)

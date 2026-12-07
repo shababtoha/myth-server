@@ -1,5 +1,4 @@
-using System.Text.Json.Nodes;
-using Godwoven.Protocol;
+using Yggdrasil.Protocol;
 
 namespace Godwoven.Client;
 
@@ -9,79 +8,74 @@ namespace Godwoven.Client;
 /// </summary>
 public static class PlayPolicy
 {
-    public static Envelope? Choose(JsonNode view)
+    public static Envelope? Choose(MatchView? view)
     {
-        if (!JsonRead.Bool(view, "awaitingYou")) return null;
-        var phase = JsonRead.String(view, "phase") ?? "";
+        if (view == null || !view.AwaitingYou) return null;
+        var phase = view.Phase ?? "";
         switch (phase)
         {
             case "mulligan":
-                return Envelope.Command(Msg.MatchMulligan, new JsonObject { ["cardIds"] = new JsonArray() });
+                return Envelope.Command(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() });
             case "target":
             case "banish":
                 var target = FirstTarget(view);
-                if (target != 0) return Envelope.Command(Msg.MatchTarget, new JsonObject { ["unitId"] = target });
-                if (JsonRead.Bool(view, "canFinish")) return Envelope.Command(Msg.MatchFinish, new JsonObject());
+                if (target != 0) return Envelope.Command(Msg.MatchTarget, new TargetPayload { UnitId = target });
+                if (view.CanFinish) return Envelope.Command(Msg.MatchFinish, new EmptyPayload());
                 break;
             case "move":
-                return Envelope.Command(Msg.MatchMove, new JsonObject { ["retreat"] = false });
+                return Envelope.Command(Msg.MatchMove, new MovePayload { Retreat = false });
             case "death":
-                return Envelope.Command(Msg.MatchSkip, new JsonObject());
+                return Envelope.Command(Msg.MatchSkip, new EmptyPayload());
             case "forecast":
-                return Envelope.Command(Msg.MatchForecast, new JsonObject { ["index"] = 0, ["bottom"] = false });
+                return Envelope.Command(Msg.MatchForecast, new ForecastPayload { Index = 0, Bottom = false });
             case "discard":
-                return Envelope.Command(Msg.MatchDiscard, new JsonObject { ["index"] = 0 });
+                return Envelope.Command(Msg.MatchDiscard, new DiscardPayload { Index = 0 });
             case "resurrect":
                 var revived = FirstTarget(view);
                 if (revived != 0)
-                    return Envelope.Command(Msg.MatchResurrect, new JsonObject { ["unitId"] = revived, ["lane"] = "offense", ["index"] = 0 });
+                    return Envelope.Command(Msg.MatchResurrect, new ResurrectPayload { UnitId = revived, Lane = "offense", Index = 0 });
                 break;
             case "ready":
                 var play = ChoosePlay(view);
                 if (play != null) return play;
-                if (JsonRead.Bool(view, "canPass")) return Envelope.Command(Msg.MatchPass, new JsonObject());
+                if (view.CanPass) return Envelope.Command(Msg.MatchPass, new EmptyPayload());
                 break;
         }
-        if (JsonRead.Bool(view, "canFinish")) return Envelope.Command(Msg.MatchFinish, new JsonObject());
-        if (JsonRead.Bool(view, "canPass")) return Envelope.Command(Msg.MatchPass, new JsonObject());
+        if (view.CanFinish) return Envelope.Command(Msg.MatchFinish, new EmptyPayload());
+        if (view.CanPass) return Envelope.Command(Msg.MatchPass, new EmptyPayload());
         return null;
     }
 
-    static Envelope? ChoosePlay(JsonNode view)
+    static Envelope? ChoosePlay(MatchView view)
     {
-        if (view["yourHand"] is not JsonArray hand) return null;
-        JsonNode? offense = null;
-        JsonNode? defense = null;
+        if (view.YourHand == null || view.YourHand.Length == 0) return null;
+        HandCard? offense = null;
+        HandCard? defense = null;
         var offenseCost = int.MaxValue;
         var defenseCost = int.MaxValue;
-        foreach (var card in hand)
+        foreach (var card in view.YourHand)
         {
-            if (card == null) continue;
-            var cost = JsonRead.Int(card, "energy");
-            if (JsonRead.Bool(card, "offenseLegal") && cost < offenseCost)
+            if (card.OffenseLegal && card.Energy < offenseCost)
             {
                 offense = card;
-                offenseCost = cost;
+                offenseCost = card.Energy;
             }
-            if (JsonRead.Bool(card, "defenseLegal") && cost < defenseCost)
+            if (card.DefenseLegal && card.Energy < defenseCost)
             {
                 defense = card;
-                defenseCost = cost;
+                defenseCost = card.Energy;
             }
         }
-        if (offense != null) return Play(JsonRead.String(offense, "cardId")!, "offense");
-        if (defense != null) return Play(JsonRead.String(defense, "cardId")!, "defense");
+        if (offense?.CardId != null) return Play(offense.CardId, "offense");
+        if (defense?.CardId != null) return Play(defense.CardId, "defense");
         return null;
     }
 
     static Envelope Play(string cardId, string lane) =>
-        Envelope.Command(Msg.MatchPlay, new JsonObject { ["cardId"] = cardId, ["lane"] = lane, ["index"] = 0 });
+        Envelope.Command(Msg.MatchPlay, new PlayPayload { CardId = cardId, Lane = lane, Index = 0 });
 
-    static int FirstTarget(JsonNode view)
-    {
-        if (view["legalTargets"] is not JsonArray targets || targets.Count == 0) return 0;
-        return JsonRead.Number(targets[0], 0);
-    }
+    static int FirstTarget(MatchView view) =>
+        view.LegalTargets is { Length: > 0 } targets ? targets[0] : 0;
 }
 
 public static class ScriptedSeat
@@ -91,12 +85,13 @@ public static class ScriptedSeat
         await foreach (var envelope in client.Events.ReadAllAsync(cancellationToken))
         {
             if (envelope.Type == Msg.GameOver) return;
-            if (envelope.Type != Msg.MatchPrompt || envelope.Payload == null) continue;
-            var choice = PlayPolicy.Choose(envelope.Payload);
+            if (envelope.Type != Msg.MatchPrompt) continue;
+            var view = envelope.ReadPayload<MatchView>();
+            var choice = PlayPolicy.Choose(view);
             if (choice == null) continue;
-            var result = await client.CommandAsync(choice.Type, choice.Payload, cancellationToken, commandTimeout);
-            if (result.Kind == "error" && JsonRead.Bool(envelope.Payload, "canPass"))
-                await client.CommandAsync(Msg.MatchPass, new JsonObject(), cancellationToken, commandTimeout);
+            var result = await client.SendCommandAsync(choice, cancellationToken, commandTimeout);
+            if (result.Kind == "error" && view?.CanPass == true)
+                await client.CommandAsync(Msg.MatchPass, new EmptyPayload(), cancellationToken, commandTimeout);
         }
     }
 }
