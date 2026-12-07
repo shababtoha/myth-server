@@ -12,6 +12,7 @@ for _ in $(seq 1 60); do
   fi
   sleep 1
 done
+dotnet /app/godwoven.dll --url "$URL" --mode session
 dotnet /app/godwoven.dll --url "$URL" --mode casual
 dotnet /app/godwoven.dll --url "$URL" --mode ranked
 dotnet /app/godwoven.dll --url "$URL" --mode friend

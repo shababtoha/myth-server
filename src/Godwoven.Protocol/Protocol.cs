@@ -63,6 +63,9 @@ public static class Msg
     public const string MatchSkip = "match.skip";
     public const string MatchPass = "match.pass";
     public const string MatchForfeit = "match.forfeit";
+    public const string MatchConcede = "match.concede";
+    public const string MatchLeave = "match.leave";
+    public const string MatchRematch = "match.rematch";
 
     public const string CardPlayed = "match.card_played";
     public const string UnitMoved = "match.unit_moved";
@@ -75,6 +78,9 @@ public static class Msg
     public const string GameOver = "match.game_over";
     public const string OpponentDisconnected = "match.opponent_disconnected";
     public const string OpponentReconnected = "match.opponent_reconnected";
+    public const string RematchRequested = "match.rematch_requested";
+    public const string RematchDeclined = "match.rematch_declined";
+    public const string RematchTimeout = "match.rematch_timeout";
 }
 
 public static class Err
@@ -96,6 +102,7 @@ public static class Err
     public const string NotHost = "NOT_HOST";
     public const string UnknownType = "UNKNOWN_TYPE";
     public const string Draining = "DRAINING";
+    public const string DisplayName = "DISPLAY_NAME";
 }
 
 public sealed class Envelope

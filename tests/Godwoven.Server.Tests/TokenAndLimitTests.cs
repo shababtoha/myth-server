@@ -10,7 +10,7 @@ public class TokenAndLimitTests
     [Fact]
     public void Guest_token_round_trips_the_player()
     {
-        var clock = new ManualClock { UtcNow = DateTimeOffset.Parse("2026-12-04T00:00:00Z") };
+        var clock = new ManualClock { UtcNow = DateTimeOffset.UtcNow };
         var tokens = new HmacTokenService(Options.Create(new AuthOptions
         {
             SigningKey = AuthOptions.DevSigningKey
@@ -34,10 +34,15 @@ public class TokenAndLimitTests
     }
 
     [Fact]
-    public void Display_names_drop_punctuation_and_blank_input()
+    public void Display_names_trim_and_reject_illegal_characters()
     {
-        Assert.Equal("Wanderer", DisplayNames.Clean("   "));
-        Assert.Equal("Aria of Rome", DisplayNames.Clean("  Aria of Rome!!! "));
+        Assert.True(DisplayNames.TryNormalize("  Aria of Rome  ", out var name, out _));
+        Assert.Equal("Aria of Rome", name);
+        Assert.True(DisplayNames.TryNormalize("A_B-1", out _, out _));
+        Assert.False(DisplayNames.TryNormalize("   ", out _, out _));
+        Assert.False(DisplayNames.TryNormalize("Ab", out _, out _));
+        Assert.False(DisplayNames.TryNormalize("Aria of Rome!!!", out _, out _));
+        Assert.False(DisplayNames.TryNormalize(new string('A', 17), out _, out _));
     }
 
     [Fact]

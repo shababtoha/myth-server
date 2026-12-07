@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Play casual, ranked, and friend matches against the compose stack.
+# Play a named session (match, rematch, quit), then casual, ranked, and friend matches.
 # Requires Docker. From the repo root: ./scripts/e2e.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

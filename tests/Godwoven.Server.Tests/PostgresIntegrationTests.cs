@@ -73,7 +73,10 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
     {
         await using var host = PlayHost();
         var http = host.CreateClient();
-        var login = await GodwovenClient.GuestAsync(http, "Aria of Rome!!!");
+        using var rejectedName = new StringContent("""{"displayName":"Aria of Rome!!!"}""", Encoding.UTF8, "application/json");
+        var rejected = await http.PostAsync("/v1/auth/guest", rejectedName);
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, rejected.StatusCode);
+        var login = await GodwovenClient.GuestAsync(http, "  Aria of Rome  ");
         Assert.Equal("Aria of Rome", login.DisplayName);
         var tokens = host.Services.GetRequiredService<ITokenService>();
         var identity = tokens.Validate(login.AccessToken);
@@ -86,8 +89,8 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         Assert.Equal("Aria of Rome", stored!.DisplayName);
         Assert.Equal(1000, stored.Rating);
 
-        var rejected = await ReadUntil(host, "not-a-token", item => item.Kind == "error" || item.Type == Msg.SessionBye, TimeSpan.FromSeconds(5));
-        Assert.Contains(rejected, item => JsonRead.String(item.Payload, "code") == Err.Unauthorized);
+        var denied = await ReadUntil(host, "not-a-token", item => item.Kind == "error" || item.Type == Msg.SessionBye, TimeSpan.FromSeconds(5));
+        Assert.Contains(denied, item => JsonRead.String(item.Payload, "code") == Err.Unauthorized);
     }
 
     [Fact]
@@ -133,6 +136,9 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         Assert.Equal("result", leftQueue.Kind);
         Assert.True(JsonRead.Bool(leftQueue.Payload, "left"));
         await WaitFor(left.Client, Msg.MatchStarted, TimeSpan.FromSeconds(10));
+        var startedView = left.Client.History.Last(item => item.Type == Msg.MatchStarted);
+        Assert.Equal("Left", JsonRead.String(startedView.Payload, "yourName"));
+        Assert.Equal("Right", JsonRead.String(startedView.Payload, "opponentName"));
 
         var unknown = await left.Client.CommandAsync("match.nope", new JsonObject());
         Assert.Equal(Err.UnknownType, JsonRead.String(unknown.Payload, "code"));
@@ -351,7 +357,7 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         var matchIds = new List<string>();
         for (var i = 0; i < 40; i++)
         {
-            var seat = await Connect(host, await GodwovenClient.GuestAsync(http, "P" + i));
+            var seat = await Connect(host, await GodwovenClient.GuestAsync(http, "Seat" + i.ToString("00")));
             seats.Add(seat);
             var joined = await seat.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
             var matchId = JsonRead.String(joined.Payload, "matchId");
@@ -369,6 +375,58 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         }
         foreach (var seat in seats)
             await seat.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task An_unanswered_rematch_times_out()
+    {
+        await using var host = Host(new Dictionary<string, string?> { ["Server:RematchWindowSeconds"] = "1" });
+        var http = host.CreateClient();
+        await using var aria = await Connect(host, await GodwovenClient.GuestAsync(http, "Aria"));
+        await using var bryn = await Connect(host, await GodwovenClient.GuestAsync(http, "Bryn"));
+        await aria.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        await bryn.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        Assert.Equal("result", (await aria.Client.CommandAsync(Msg.MatchForfeit, new JsonObject())).Kind);
+        await WaitFor(bryn.Client, Msg.RematchTimeout, TimeSpan.FromSeconds(5));
+        var timedOut = bryn.Client.History.Last(item => item.Type == Msg.RematchTimeout);
+        Assert.Equal("timeout", JsonRead.String(timedOut.Payload, "reason"));
+        var late = await aria.Client.CommandAsync(Msg.MatchRematch, new JsonObject());
+        Assert.Equal(Err.Phase, JsonRead.String(late.Payload, "code"));
+    }
+
+    [Fact]
+    public async Task Rematch_and_a_quit_free_both_seats_for_another_queue()
+    {
+        await using var host = Host(new Dictionary<string, string?> { ["Server:RematchWindowSeconds"] = "2" });
+        var http = host.CreateClient();
+        await using var aria = await Connect(host, await GodwovenClient.GuestAsync(http, "Aria"));
+        await using var bryn = await Connect(host, await GodwovenClient.GuestAsync(http, "Bryn"));
+        await aria.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        var matched = await bryn.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        var firstId = JsonRead.String(matched.Payload, "matchId");
+        Assert.Equal("result", (await aria.Client.CommandAsync(Msg.MatchConcede, new JsonObject())).Kind);
+        await WaitFor(bryn.Client, Msg.GameOver, TimeSpan.FromSeconds(10));
+
+        Assert.True(JsonRead.Bool((await aria.Client.CommandAsync(Msg.MatchRematch, new JsonObject())).Payload, "waiting"));
+        var again = await bryn.Client.CommandAsync(Msg.MatchRematch, new JsonObject());
+        var secondId = JsonRead.String(again.Payload, "matchId");
+        Assert.NotEqual(firstId, secondId);
+        Assert.Equal("result", (await bryn.Client.CommandAsync(Msg.MatchLeave, new JsonObject())).Kind);
+        Envelope? left = null;
+        for (var i = 0; i < 50 && left == null; i++)
+        {
+            left = aria.Client.History.LastOrDefault(item => item.Type == Msg.GameOver && item.MatchId == secondId);
+            if (left == null) await Task.Delay(100);
+        }
+        Assert.NotNull(left);
+        Assert.Equal("leave", JsonRead.String(left!.Payload, "reason"));
+        Assert.Equal("a", JsonRead.String(left.Payload, "winnerSeat"));
+
+        var queued = await aria.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        Assert.Equal("result", queued.Kind);
+        Assert.True(JsonRead.Bool(queued.Payload, "queued"));
+        var repaired = await bryn.Client.CommandAsync(Msg.QueueJoin, new JsonObject { ["mode"] = "casual" });
+        Assert.False(string.IsNullOrWhiteSpace(JsonRead.String(repaired.Payload, "matchId")));
     }
 
     PostgresHost PlayHost() => Host(null);
@@ -490,6 +548,7 @@ public sealed class PostgresHost : WebApplicationFactory<Program>
         Set(builder, "Server:MulliganTimeoutSeconds", "0");
         Set(builder, "Server:DisconnectGraceSeconds", "30");
         Set(builder, "Server:RoundLimit", "4");
+        Set(builder, "Server:RematchWindowSeconds", "60");
         Set(builder, "Server:HeartbeatIntervalSeconds", "30");
         Set(builder, "Server:HeartbeatTimeoutSeconds", "90");
         Set(builder, "Server:RateLimitPerSecond", "100");

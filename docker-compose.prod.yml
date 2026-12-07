@@ -1,0 +1,63 @@
+name: godwoven-prod
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-godwoven}
+    volumes:
+      - godwoven-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  godwoven:
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+    image: godwoven-server:prod
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${GODWOVEN_PORT:-8080}:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:8080
+      Auth__SigningKey: ${AUTH_SIGNING_KEY:?Set AUTH_SIGNING_KEY in .env to 32 or more bytes}
+      Auth__Issuer: ${AUTH_ISSUER:-godwoven}
+      Auth__Audience: ${AUTH_AUDIENCE:-godwoven-client}
+      ConnectionStrings__Godwoven: Host=postgres;Port=5432;Database=${POSTGRES_DB:-godwoven};Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD}
+      Cors__AllowedOrigins: ${CORS_ALLOWED_ORIGINS:-}
+      Server__PublicBaseUrl: ${PUBLIC_BASE_URL:-}
+      Server__TrustProxy: "true"
+      Logging__LogLevel__Default: ${LOG_LEVEL:-Information}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+
+  migrate:
+    profiles: ["tools"]
+    image: godwoven-server:prod
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      Auth__SigningKey: ${AUTH_SIGNING_KEY:?Set AUTH_SIGNING_KEY in .env to 32 or more bytes}
+      ConnectionStrings__Godwoven: Host=postgres;Port=5432;Database=${POSTGRES_DB:-godwoven};Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD}
+    command: ["--migrate"]
+    restart: "no"
+
+volumes:
+  godwoven-pg:

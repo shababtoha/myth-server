@@ -63,10 +63,11 @@ Rules:
 | `NOT_HOST` | Only the host can start the room. |
 | `UNKNOWN_TYPE` | The server does not understand `type`. |
 | `DRAINING` | The process is shutting down and is not accepting new play. |
+| `DISPLAY_NAME` | `POST /v1/auth/guest` rejected the display name. HTTP 400, not a WebSocket error. |
 
 ## Connection lifecycle
 
-1. `POST /v1/auth/guest` with `{ "displayName": "Aria" }`. The response is `{ "accessToken", "playerId", "displayName", "expiresAt" }`. Display names keep letters, digits, spaces, `-`, `_`, and `'`, and are trimmed to 24 characters. Anything else becomes `Wanderer`. Each call mints a new player id.
+1. `POST /v1/auth/guest` with `{ "displayName": "Aria" }`. The server trims the name. It must then be 3 to 16 characters and use only letters, digits, spaces, `_`, and `-`. The response is `{ "accessToken", "playerId", "displayName", "expiresAt" }`, and `displayName` is the trimmed name. That name is stored on the new guest row. Names do not have to be unique. Each call mints a new player id. A name that fails the check is HTTP 400 `{ "code": "DISPLAY_NAME", "message": "…" }` and creates no account.
 2. Open `GET /ws`. Pass the token in one of two ways:
    - Query: `/ws?access_token=<jwt>`
    - Header: `Authorization: Bearer <jwt>`
@@ -87,12 +88,13 @@ Rules:
   "protocol": 1,
   "heartbeatSeconds": 10,
   "matchId": null,
+  "rematchMatchId": null,
   "roomCode": null,
   "queued": null
 }
 ```
 
-`matchId` is set when this player still has a match on this process. `queued` is `casual` or `ranked` when they are waiting. `roomCode` is set when they are in a friend room that has not started.
+`matchId` is set while this player is in a match that has not ended. `rematchMatchId` is the finished match id during the 60 second rematch window, and null otherwise. `queued` is `casual` or `ranked` when they are waiting. `roomCode` is set when they are in a friend room that has not started.
 
 Inbound frames are capped at `maxMessageBytes` (default 16384). The default token bucket is 60 burst and 30 messages per second.
 
@@ -119,14 +121,18 @@ Both seats then receive `queue.matched` (no `seq`):
   "matchId": "…",
   "mode": "casual",
   "yourSeat": "a",
-  "you": { "playerId": "…", "displayName": "Aria" },
-  "opponent": { "playerId": "…", "displayName": "Bryn" }
+  "yourName": "Aria",
+  "opponentName": "Bryn",
+  "you": { "playerId": "…", "displayName": "Aria", "name": "Aria" },
+  "opponent": { "playerId": "…", "displayName": "Bryn", "name": "Bryn" }
 }
 ```
 
 Seat `a` is the player who entered the queue first. Casual pairing is first-in, first-out. Ranked pairing waits until the rating gap fits a window of `min(600, 100 + waitedSeconds * 25)` and then pairs the closest legal couple. A background sweep retries ranked pairs about once a second. Ranked matches update Elo (K=24) and store the new ratings. Casual matches do not.
 
-`queue.leave` returns `{ "left": true }` or `{ "left": false }`. Dropping the socket also leaves the queue. It does not leave a match; see reconnect.
+`queue.leave` returns `{ "left": true }` or `{ "left": false }`. Dropping the socket also leaves the queue. It does not resign a match that is still being played; `match.leave` does that. A finished match does not block `queue.join`. Joining the queue during a rematch window declines the rematch.
+
+When the pairing is a rematch, `queue.matched` and `room.started` also include `"rematch": true` and `"previousMatchId"`. A fresh queue omits both.
 
 ## Friend rooms
 
@@ -136,7 +142,7 @@ Seat `a` is the player who entered the queue first. Casual pairing is first-in, 
 {
   "roomId": "…",
   "code": "K7QMP2",
-  "host": { "playerId": "…", "displayName": "Aria" },
+  "host": { "playerId": "…", "displayName": "Aria", "name": "Aria" },
   "guest": null
 }
 ```
@@ -170,6 +176,8 @@ Lanes are the two rows the rules engine already uses. Protocol lane `offense` is
   "opponentEnergy": 5,
   "yourGlory": 0,
   "opponentGlory": 0,
+  "yourName": "Aria",
+  "opponentName": "Bryn",
   "yourHand": [
     {
       "cardId": "RM01",
@@ -243,7 +251,10 @@ Send these only while `awaitingYou` is true, unless noted.
 | `match.discard` | `{ "index": 0 }` | Discard that index from the mortal-hand prompt. |
 | `match.skip` | `{}` | Skip a death-choice prompt. |
 | `match.pass` | `{}` | Spend the round's card without playing. Legal in `ready`. |
-| `match.forfeit` | `{}` | The other seat wins immediately. |
+| `match.forfeit` | `{}` | The other seat wins immediately. Reason `forfeit`. Legal even during mulligan. |
+| `match.concede` | `{}` | Same as forfeit, with reason `concede`. Legal even when it is not your turn. |
+| `match.leave` | `{}` | Same as forfeit, with reason `leave`. During the rematch window it declines instead of starting a loss. |
+| `match.rematch` | `{}` | Accept a rematch. Only after `match.game_over`, while `rematchMatchId` is set. |
 
 An accepted result is `{ "accepted": true }` plus `matchId`. The events that follow are the effect.
 
@@ -264,8 +275,8 @@ An accepted result is `{ "accepted": true }` plus `matchId`. The events that fol
   ],
   "checkpoints": [4],
   "seats": {
-    "a": { "playerId": "…", "displayName": "Aria" },
-    "b": { "playerId": "…", "displayName": "Bryn" }
+    "a": { "playerId": "…", "displayName": "Aria", "name": "Aria" },
+    "b": { "playerId": "…", "displayName": "Bryn", "name": "Bryn" }
   }
 }
 ```
@@ -278,19 +289,53 @@ Public events, in the order the engine produced them:
 
 | Type | Payload |
 | --- | --- |
-| `match.mulligan_resolved` | `{ "seat", "swapped" }` |
-| `match.turn_started` | `{ "seat", "round" }` |
-| `match.turn_ended` | `{ "seat", "reason" }` where reason is `played`, `passed`, `targeted`, `finished`, or similar |
-| `match.card_played` | `{ "seat", "cardId", "name", "tier", "lane", "slot", "unitId", "energy", "power", "mode" }` |
+| `match.mulligan_resolved` | `{ "seat", "name", "swapped" }` |
+| `match.turn_started` | `{ "seat", "name", "round" }` |
+| `match.turn_ended` | `{ "seat", "name", "reason" }` where reason is `played`, `passed`, `targeted`, `finished`, or similar |
+| `match.card_played` | `{ "seat", "playerName", "cardId", "name", "tier", "lane", "slot", "unitId", "energy", "power", "mode" }` |
 | `match.unit_moved` | `{ "unitId", "cardId", "fromLane", "fromSlot", "toLane", "toSlot" }` |
 | `match.combat_resolved` | `{ "unitId", "cardId", "damage", "defeated", "remainingPower" }` |
-| `match.ability_triggered` | `{ "seat", "cardId", "ability", "detail" }` |
+| `match.ability_triggered` | `{ "seat", "name", "cardId", "ability", "detail" }` |
 | `match.round_advanced` | `{ "fromRound", "toRound", "gloryA", "gloryB", "matchEnded" }` |
-| `match.game_over` | `{ "outcome", "winnerSeat", "reason", "gloryA", "gloryB" }` |
-| `match.opponent_disconnected` | `{ "seat", "graceSeconds" }` |
-| `match.opponent_reconnected` | `{ "seat" }` |
+| `match.game_over` | `{ "outcome", "winnerSeat", "winnerName", "reason", "gloryA", "gloryB", "nameA", "nameB" }` |
+| `match.opponent_disconnected` | `{ "seat", "name", "graceSeconds" }` |
+| `match.opponent_reconnected` | `{ "seat", "name" }` |
 
-`match.card_played.mode` is the lane that was played (`offense` or `defense`). `match.ability_triggered.ability` is the engine ability name (`Strike`, `Escort`, `Guard`, `Summon`, `Boost`, `Forecast`, …). `match.game_over.reason` is `rounds`, `forfeit`, `disconnect`, or `timeout`. `winnerSeat` is null on a draw. `outcome` is `a`, `b`, or `draw`.
+`match.card_played.mode` is the lane that was played (`offense` or `defense`). `match.card_played.name` is the card. `playerName` on that event, and `name` on the other seat events, is the guest display name. `match.ability_triggered.ability` is the engine ability name (`Strike`, `Escort`, `Guard`, `Summon`, `Boost`, `Forecast`, …). `match.game_over.reason` is `rounds`, `forfeit`, `concede`, `leave`, `disconnect`, or `timeout`. `winnerSeat` and `winnerName` are null on a draw. `outcome` is `a`, `b`, or `draw`. `nameA` and `nameB` are the two guest names.
+
+Every seat view (`match.started`, `match.state`, `match.prompt`, and the resume snapshot) includes `yourName` and `opponentName`. `match.started.seats.a.name` and `seats.b.name` are the same strings.
+
+## Rematch
+
+After `match.game_over` the server frees both seats immediately, so `queue.join` works again, and opens a rematch window of `rematchWindowSeconds` (default 60). `session.welcome.rematchMatchId` is that finished match id until the window closes.
+
+`match.rematch` accepts. The first accept returns `{ "accepted": true, "waiting": true, "matchId", "expiresAt" }`. Both sockets receive `match.rematch_requested` (no `seq`):
+
+```json
+{ "matchId": "…", "seat": "a", "playerId": "…", "displayName": "Aria", "name": "Aria", "expiresAt": "2026-12-07T16:40:00.0000000+00:00" }
+```
+
+When the second player also sends `match.rematch` before `expiresAt`, the server deals a new match: new `matchId`, new seed, same two players and the same mode. The second result is `{ "accepted": true, "waiting": false, "matched": true, "matchId", "previousMatchId" }`. Both then receive `queue.matched` or `room.started` with `rematch: true` and `previousMatchId`, then a normal `match.started`.
+
+If the other player sends `match.leave` or `match.concede`, queues, or disconnects during the window, both sockets receive `match.rematch_declined` (no `seq`):
+
+```json
+{ "matchId": "…", "reason": "left", "seat": "b", "playerId": "…", "displayName": "Bryn", "name": "Bryn" }
+```
+
+`reason` is `left`, `concede`, `queued`, or `disconnected`.
+
+If the window ends without two accepts, both sockets receive `match.rematch_timeout` (no `seq`):
+
+```json
+{ "matchId": "…", "reason": "timeout" }
+```
+
+A later `match.rematch` is `WRONG_PHASE`. These three events are not part of the match log and have no `seq`.
+
+## Quit
+
+`match.leave` and `match.concede` during a live match end it at once. The quitter loses. `match.game_over.reason` is `leave` or `concede`, and `winnerSeat` is the other seat. Both seats are free as soon as that event is produced, so either player can `queue.join` or `match.rematch` without waiting for the other. `match.forfeit` is the same shape with reason `forfeit`.
 
 One card per seat per round. After both seats have acted the server advances the round itself. Passing spends the card. If the turn timer fires, the server mulligans an empty selection, passes a ready prompt, takes the first legal target, finishes when that is legal, or forfeits when nothing is legal. `turnTimeoutSeconds` and `mulliganTimeoutSeconds` of 0 disable those clocks.
 
@@ -298,7 +343,7 @@ One card per seat per round. After both seats have acted the server advances the
 
 Closing the socket during a match starts a grace timer (`disconnectGraceSeconds`, default 20). The opponent gets `match.opponent_disconnected`. Reconnect and `session.resume` before the timer ends. When it ends, the missing seat forfeits with reason `disconnect`.
 
-Leaving the queue is immediate. Friend rooms that have not started are left immediately. A finished match stays in the process for `matchRetentionSeconds` (default 600) so a client can still resume the live log, and the public event log is also written to the database.
+Leaving the queue is immediate. Friend rooms that have not started are left immediately. A match that is still being played can be resumed until it ends. When it ends, `matchId` is cleared and `session.resume` returns `NOT_IN_MATCH`. The process keeps the finished actor for `matchRetentionSeconds` (default 600) and writes the public event log to the database. Play again with `match.rematch` or `queue.join`.
 
 `session.resume` payload `{ "afterSeq": 12 }`. Result:
 
@@ -326,7 +371,7 @@ Welcome's `matchId` tells the client that a resume is required. Until resume, th
 | `GET` | `/health` | `{ "status": "ok" }` |
 | `GET` | `/ready` | `{ "status": "ready" }`, or 503 `{ "status": "draining" }` while shutting down |
 | `GET` | `/metrics` | Prometheus text. Counters also sit on the `Godwoven.Server` meter. |
-| `POST` | `/v1/auth/guest` | `{ "displayName" }` → `{ "accessToken", "playerId", "displayName", "expiresAt" }` |
+| `POST` | `/v1/auth/guest` | `{ "displayName" }` → `{ "accessToken", "playerId", "displayName", "expiresAt" }`. Invalid names are HTTP 400 `{ "code": "DISPLAY_NAME", "message" }`. |
 
 CORS allows any origin so a local Unity editor can call the guest endpoint. Put a real origin list in front of a public deployment. Terminate TLS at a proxy. The process itself speaks HTTP.
 
@@ -335,7 +380,8 @@ CORS allows any origin so a local Unity editor can call the guest endpoint. Put 
 - Guest login, then the WebSocket, then `session.ping` → `session.pong`.
 - Queue and friend-room screens from the messages above.
 - A board driven only by `match.started`, `match.state`, `match.prompt`, and the public events.
-- Commands from the local seat only when `awaitingYou` is true.
+- Commands from the local seat only when `awaitingYou` is true. `match.concede`, `match.leave`, `match.forfeit`, and `match.rematch` are the exceptions above.
+- Show `yourName` and `opponentName` from the seat view. After `match.game_over`, offer rematch until `match.rematch_declined` or `match.rematch_timeout`.
 - Reconnect: store the last applied `seq`, open a new socket with the same token, `session.resume` with that `afterSeq`, and dedupe.
 - Show `payload.message` from errors. Do not infer a new board from a rejected command.
 

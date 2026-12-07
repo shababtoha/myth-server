@@ -56,6 +56,8 @@ docker compose up --build
 
 That publishes `http://localhost:8080` and the database on `localhost:5432`. Credentials come from `.env` or the defaults in `.env.example`. Override `Auth__SigningKey` when the port is not only yours. The database password in `.env.example` is a local default, not a production secret.
 
+A public host is a different compose file. [docs/DEPLOY.md](docs/DEPLOY.md) covers the production image, the required signing key, Postgres, Caddy or nginx for `https` and `wss`, and backups. Android and Windows builds connect to `wss://<your-host>/ws`.
+
 Smoke-test two players against a running server:
 
 ```powershell
@@ -67,6 +69,7 @@ dotnet run --project tools\Godwoven.Cli -- --url http://localhost:8080 --mode fr
 dotnet run --project tools/Godwoven.Cli -- --url http://localhost:8080 --mode casual
 dotnet run --project tools/Godwoven.Cli -- --url http://localhost:8080 --mode ranked
 dotnet run --project tools/Godwoven.Cli -- --url http://localhost:8080 --mode friend
+dotnet run --project tools/Godwoven.Cli -- --url http://localhost:8080 --mode session
 ```
 
 The CLI logs in two guests, queues them or seats them in a private room, and plays the battle catalog until `match.game_over`.
@@ -79,7 +82,7 @@ Unit tests keep using the in-memory stores. The integration tests start a throwa
 dotnet test Godwoven.Server.sln -c Release
 ```
 
-The compose end-to-end run builds the server image and a headless two-player client, then plays a casual match, a ranked match, and a friend-room match. The command exits non-zero if a match does not finish.
+The compose end-to-end run builds the server image and a headless two-player client. It plays a named session (one full match, a rematch, then a quit and a fresh queue), then a casual match, a ranked match, and a friend-room match. The command exits non-zero if a match does not finish.
 
 ```powershell
 .\scripts\e2e.ps1
