@@ -10,6 +10,7 @@ using Godwoven.Server.Rooms;
 using Godwoven.Server.Rules;
 using Godwoven.Server.Stores;
 using Godwoven.Server.Transport;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -42,10 +43,36 @@ builder.Services.AddSingleton<IGameCoordinator, GameCoordinator>();
 builder.Services.AddSingleton<GameGateway>();
 builder.Services.AddHostedService<MatchmakingPump>();
 builder.Services.AddHostedService<ShutdownDrain>();
+var trustProxy = builder.Configuration.GetValue("Server:TrustProxy", false);
+if (trustProxy)
+{
+    builder.Services.Configure<ForwardedHeadersOptions>(options =>
+    {
+        options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto | ForwardedHeaders.XForwardedHost;
+        options.KnownNetworks.Clear();
+        options.KnownProxies.Clear();
+    });
+}
+var allowedOrigins = (builder.Configuration["Cors:AllowedOrigins"] ?? "")
+    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
-    policy.AllowAnyHeader().AllowAnyMethod().AllowAnyOrigin()));
+{
+    policy.AllowAnyHeader().AllowAnyMethod();
+    if (allowedOrigins.Length == 0) policy.AllowAnyOrigin();
+    else policy.WithOrigins(allowedOrigins);
+}));
 
 var app = builder.Build();
+var auth = app.Services.GetRequiredService<IOptions<AuthOptions>>().Value;
+var signingKey = auth.SigningKey ?? "";
+var production = app.Environment.IsProduction();
+if (production && (string.IsNullOrWhiteSpace(signingKey) || signingKey == AuthOptions.DevSigningKey || System.Text.Encoding.UTF8.GetByteCount(signingKey) < 32))
+{
+    app.Logger.LogCritical("Production requires Auth__SigningKey of at least 32 bytes, and it must not be the development key.");
+    Environment.ExitCode = 1;
+    await app.DisposeAsync();
+    return;
+}
 if (connectionString != null)
 {
     await DatabaseStartup.MigrateAsync(
@@ -68,8 +95,8 @@ if (args.Contains("--migrate"))
     await app.DisposeAsync();
     return;
 }
-var auth = app.Services.GetRequiredService<IOptions<AuthOptions>>().Value;
-if (auth.SigningKey == AuthOptions.DevSigningKey)
+if (trustProxy) app.UseForwardedHeaders();
+if (signingKey == AuthOptions.DevSigningKey)
     app.Logger.LogWarning("Auth:SigningKey is the development key. Set Auth__SigningKey before this process is reachable beyond your machine.");
 var battle = BattleLibrary.Current;
 app.Logger.LogInformation("Battle catalog {Catalog}: {Factions} factions, {Cards} cards, {Omitted} omitted.",
@@ -80,12 +107,28 @@ foreach (var omitted in battle.Omitted)
 app.UseCors();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
 
-app.MapGet("/", () => Results.Ok(new
+app.MapGet("/", (IOptions<ServerOptions> serverOptions) =>
 {
-    service = "godwoven",
-    protocol = Codec.Version,
-    websocket = "/ws"
-}));
+    var publicBase = (serverOptions.Value.PublicBaseUrl ?? "").Trim().TrimEnd('/');
+    string? socketUrl = null;
+    if (!string.IsNullOrEmpty(publicBase))
+    {
+        var socketBase = publicBase;
+        if (socketBase.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            socketBase = "wss://" + socketBase["https://".Length..];
+        else if (socketBase.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            socketBase = "ws://" + socketBase["http://".Length..];
+        socketUrl = socketBase + "/ws";
+    }
+    return Results.Ok(new
+    {
+        service = "godwoven",
+        protocol = Codec.Version,
+        websocket = "/ws",
+        publicBaseUrl = string.IsNullOrEmpty(publicBase) ? null : publicBase,
+        websocketUrl = socketUrl
+    });
+});
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 app.MapGet("/ready", (ServerMetrics metrics) => metrics.Draining
     ? Results.Json(new { status = "draining" }, statusCode: StatusCodes.Status503ServiceUnavailable)
@@ -93,7 +136,8 @@ app.MapGet("/ready", (ServerMetrics metrics) => metrics.Draining
 app.MapGet("/metrics", (ServerMetrics metrics) => Results.Text(metrics.Prometheus(), "text/plain; version=0.0.4"));
 app.MapPost("/v1/auth/guest", async (GuestBody body, ITokenService tokens, IPlayerRepository players, IClock clock, IOptions<AuthOptions> options, CancellationToken cancellationToken) =>
 {
-    var name = DisplayNames.Clean(body.DisplayName);
+    if (!DisplayNames.TryNormalize(body.DisplayName, out var name, out var nameError))
+        return Results.BadRequest(new { code = Err.DisplayName, message = nameError });
     var id = Guid.NewGuid().ToString("N");
     await players.GetOrCreateAsync(new TokenIdentity(id, name), cancellationToken);
     var token = tokens.Issue(id, name);

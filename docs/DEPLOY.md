@@ -1,0 +1,151 @@
+# Deploying Godwoven
+
+This is a single Linux host running Docker. The game server and Postgres stay on the private Docker network. Caddy or nginx is the only process that listens on 443. Android APKs and Windows builds connect to `https://<host>/v1/auth/guest` and `wss://<host>/ws`.
+
+The production image is `Dockerfile.prod`: a multi-stage Alpine build, published without an app host, running as the image's non-root `app` user. `docker-compose.prod.yml` adds restart policies, a named database volume, and health checks. The development `docker-compose.yml` is not this file.
+
+## What you set
+
+Copy the example and fill the two required secrets. `.env` stays on the server and is not committed.
+
+```bash
+cp .env.example .env
+openssl rand -base64 48
+```
+
+Put that output in `AUTH_SIGNING_KEY`. Put a different long password in `POSTGRES_PASSWORD`. Then set the public origin the clients will use:
+
+```bash
+PUBLIC_BASE_URL=https://play.example.com
+POSTGRES_USER=godwoven
+POSTGRES_DB=godwoven
+LOG_LEVEL=Information
+GODWOVEN_PORT=8080
+```
+
+`CORS_ALLOWED_ORIGINS` is optional. Native Android and Windows clients do not send an Origin header. Set it only if a browser client should call the HTTP API, as a comma-separated list such as `https://play.example.com`.
+
+The process reads configuration from the environment:
+
+| Variable | Required in Production | Purpose |
+| --- | --- | --- |
+| `ConnectionStrings__Godwoven` | yes | Postgres connection string. Compose fills it from `POSTGRES_*`. |
+| `Auth__SigningKey` | yes | HMAC key for guest JWTs. At least 32 bytes. The development key is rejected and the process exits before it listens. |
+| `Cors__AllowedOrigins` | no | Comma-separated browser origins. Empty allows any origin. |
+| `Server__PublicBaseUrl` | no | Public `https` origin. `GET /` then includes `websocketUrl` (`wss://…/ws` when the origin is `https`). |
+| `Server__TrustProxy` | compose sets `true` | Trust `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` from the reverse proxy. |
+| `Logging__LogLevel__Default` | no | `Information` by default. `Debug` is noisier. |
+| `ASPNETCORE_ENVIRONMENT` | compose sets `Production` | `Production` is what makes a missing signing key fatal. |
+
+Compose binds the server to `127.0.0.1:8080` only. Leave `TrustProxy` on for that layout. Do not publish port 8080 on a public interface while `TrustProxy` is true, because a client could then spoof the forwarded headers.
+
+## Start
+
+From the repo root, on the VPS:
+
+```bash
+docker compose -f docker-compose.prod.yml up -d --build
+docker compose -f docker-compose.prod.yml ps
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS http://127.0.0.1:8080/ready
+```
+
+`/health` answers as soon as the process is up. `/ready` answers 503 while the process is draining on shutdown.
+
+Migrations run when the server starts, and they retry for about 15 seconds while Postgres becomes ready. To apply them once and exit, after the image exists:
+
+```bash
+docker compose -f docker-compose.prod.yml --profile tools run --rm migrate
+```
+
+A bad or missing `AUTH_SIGNING_KEY` fails that command too. The server log line is `Production requires Auth__SigningKey of at least 32 bytes`.
+
+## HTTPS and WSS
+
+Point a DNS name at the VPS. Open TCP 80 and 443 in the host firewall. Leave 8080 closed to the internet.
+
+### Caddy
+
+Install Caddy on the host (not in this compose file). `/etc/caddy/Caddyfile`:
+
+```caddy
+play.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+Caddy obtains a certificate, sets `X-Forwarded-Proto` and `X-Forwarded-Host`, and upgrades WebSocket requests to the upstream. Reload with `caddy reload`. Clients use:
+
+- `POST https://play.example.com/v1/auth/guest` with `{ "displayName": "Aria" }`
+- `wss://play.example.com/ws?access_token=<jwt>`
+
+`GET https://play.example.com/` returns `websocketUrl` when `PUBLIC_BASE_URL` is that origin.
+
+### nginx
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name play.example.com;
+    ssl_certificate     /etc/letsencrypt/live/play.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/play.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+`Upgrade` and `Connection` are what turn the `/ws` request into a WebSocket. The long read timeout keeps a quiet match from being cut off between pings. Obtain the certificate with certbot, then `nginx -s reload`.
+
+## Backups
+
+The database volume is `godwoven-pg` in the `godwoven-prod` project. Guest accounts, ratings, and the public match log live there. Live boards do not.
+
+Dump from the running container:
+
+```bash
+docker compose -f docker-compose.prod.yml exec -T postgres \
+  pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom \
+  > "godwoven-$(date -u +%Y%m%dT%H%M%SZ).dump"
+```
+
+Copy that file off the VPS. A cron entry once a day is enough for this game. Restoring replaces the data in the volume, so stop the server first:
+
+```bash
+docker compose -f docker-compose.prod.yml stop godwoven
+docker compose -f docker-compose.prod.yml exec -T postgres \
+  pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists \
+  < godwoven-20261207T000000Z.dump
+docker compose -f docker-compose.prod.yml start godwoven
+```
+
+`pg_restore --clean` drops objects it is restoring. Take a fresh dump before you try a restore. Do not back up by copying the volume directory while Postgres is running. `docker compose down` does not delete the volume. `docker compose down -v` does.
+
+## Upgrades
+
+```bash
+git pull
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+The new process migrates on startup before it accepts play. Guest tokens signed with the previous key keep working only when `AUTH_SIGNING_KEY` stays the same.
+
+## Free and cheap hosts
+
+The process has to stay running. A match dies if the host sleeps or the free tier pauses the container.
+
+- A small always-on VPS (any provider you already use) is the straightforward place for this compose file and Caddy.
+- Oracle Cloud's Always Free ARM instance is large enough for one server and Postgres if you can get a capacity reservation. Install Docker and follow the steps above.
+- Fly.io, Render, and similar free web tiers often sleep or drop long WebSockets. They are a poor fit for a live match.
+- A home machine with a tunnel works for a private test. It is not a public match host unless the tunnel and the machine stay up.
+
+Android and Windows clients do not need a store listing to talk to your host. Ship the APK or the Windows build with `PUBLIC_BASE_URL` baked in as the `wss` origin.

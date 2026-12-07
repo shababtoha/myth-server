@@ -24,6 +24,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build image
         run: docker build -t godwoven-server .
+      - name: Build production image
+        run: docker build -f Dockerfile.prod -t godwoven-server:prod .
+      - name: Check production compose
+        env:
+          AUTH_SIGNING_KEY: ci-only-signing-key-must-be-32-bytes-or-more
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_USER: godwoven
+          PUBLIC_BASE_URL: https://play.example.com
+        run: docker compose -f docker-compose.prod.yml config >/dev/null
 
   e2e:
     runs-on: ubuntu-latest

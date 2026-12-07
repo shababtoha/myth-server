@@ -104,6 +104,7 @@ public sealed class MatchActor
     public string Catalog => _rules.Catalog;
     public string FactionA => _rules.FactionA;
     public string FactionB => _rules.FactionB;
+    public Action<MatchActor>? OnFinished { get; set; }
 
     public string SeatOf(string playerId) =>
         playerId == PlayerA ? "a" : playerId == PlayerB ? "b" : throw new InvalidOperationException("Player is not in this match.");
@@ -142,13 +143,13 @@ public sealed class MatchActor
             _subs[playerId] = new Sub(seat, sink);
             CancelGrace(seat);
             var events = _log.Where(item => item.Seq > afterSeq).Select(item => Render(item, seat)).ToList();
-            var snap = View(_rules.Snapshot(), seat);
+            var snap = WithNames(View(_rules.Snapshot(), seat), seat);
             if (wasAway && !_finished)
             {
                 Publish(new PublicItem
                 {
                     Type = Msg.OpponentReconnected,
-                    Payload = new JsonObject { ["seat"] = seat }
+                    Payload = new JsonObject { ["seat"] = seat, ["name"] = NameOf(seat) }
                 });
             }
             Nudge(seat, sink);
@@ -172,6 +173,7 @@ public sealed class MatchActor
                 Payload = new JsonObject
                 {
                     ["seat"] = seat,
+                    ["name"] = NameOf(seat),
                     ["graceSeconds"] = (int)_grace.TotalSeconds
                 }
             });
@@ -222,6 +224,8 @@ public sealed class MatchActor
         Msg.MatchSkip => _rules.Skip(seat),
         Msg.MatchPass => _rules.Pass(seat),
         Msg.MatchForfeit => _rules.Forfeit(seat, "forfeit"),
+        Msg.MatchConcede => _rules.Forfeit(seat, "concede"),
+        Msg.MatchLeave => _rules.Forfeit(seat, "leave"),
         _ => RulesStep.Fail(Err.UnknownType, "This match does not understand " + type + ".", _rules.Snapshot())
     };
 
@@ -244,6 +248,7 @@ public sealed class MatchActor
             _graceB?.Cancel();
             _ended.TrySetResult();
             _logger.LogInformation("Match {MatchId} over outcome {Outcome} reason {Reason}", Id, step.Snapshot.Outcome, step.Snapshot.Reason);
+            OnFinished?.Invoke(this);
         }
         Arm(step.Snapshot);
     }
@@ -279,11 +284,24 @@ public sealed class MatchActor
             },
             GameOverFact g => new JsonObject
             {
-                ["outcome"] = g.Outcome, ["winnerSeat"] = g.WinnerSeat, ["reason"] = g.Reason,
-                ["gloryA"] = g.GloryA, ["gloryB"] = g.GloryB
+                ["outcome"] = g.Outcome,
+                ["winnerSeat"] = g.WinnerSeat,
+                ["winnerName"] = g.WinnerSeat == "a" ? NameA : g.WinnerSeat == "b" ? NameB : null,
+                ["reason"] = g.Reason,
+                ["gloryA"] = g.GloryA,
+                ["gloryB"] = g.GloryB,
+                ["nameA"] = NameA,
+                ["nameB"] = NameB
             },
             _ => new JsonObject()
         };
+        var seatName = JsonRead.String(payload, "seat");
+        if (seatName is "a" or "b")
+        {
+            var playerName = NameOf(seatName);
+            if (payload["name"] == null) payload["name"] = playerName;
+            else payload["playerName"] = playerName;
+        }
         var type = fact switch
         {
             MulliganResolved => Msg.MulliganResolved,
@@ -328,7 +346,7 @@ public sealed class MatchActor
         JsonNode payload = item switch
         {
             PublicItem pub => pub.Payload,
-            ViewItem view => view.Started ? Started(view.Snapshot, seat) : View(view.Snapshot, seat),
+            ViewItem view => WithNames(view.Started ? Started(view.Snapshot, seat) : View(view.Snapshot, seat), seat),
             _ => new JsonObject()
         };
         return Envelope.Event(item.Type, payload?.DeepClone(), item.Seq, Id);
@@ -354,8 +372,8 @@ public sealed class MatchActor
         view["checkpoints"] = checkpoints;
         view["seats"] = new JsonObject
         {
-            ["a"] = new JsonObject { ["playerId"] = PlayerA, ["displayName"] = NameA },
-            ["b"] = new JsonObject { ["playerId"] = PlayerB, ["displayName"] = NameB }
+            ["a"] = new JsonObject { ["playerId"] = PlayerA, ["displayName"] = NameA, ["name"] = NameA },
+            ["b"] = new JsonObject { ["playerId"] = PlayerB, ["displayName"] = NameB, ["name"] = NameB }
         };
         return view;
     }
@@ -367,9 +385,19 @@ public sealed class MatchActor
         ["factionB"] = _rules.FactionB,
         ["mode"] = Mode,
         ["openingSeat"] = _rules.OpeningSeat,
-        ["playerA"] = new JsonObject { ["playerId"] = PlayerA, ["displayName"] = NameA },
-        ["playerB"] = new JsonObject { ["playerId"] = PlayerB, ["displayName"] = NameB }
+        ["playerA"] = new JsonObject { ["playerId"] = PlayerA, ["displayName"] = NameA, ["name"] = NameA },
+        ["playerB"] = new JsonObject { ["playerId"] = PlayerB, ["displayName"] = NameB, ["name"] = NameB }
     };
+
+    string NameOf(string seat) => seat == "a" ? NameA : NameB;
+
+    JsonObject WithNames(JsonObject view, string seat)
+    {
+        var youA = seat == "a";
+        view["yourName"] = youA ? NameA : NameB;
+        view["opponentName"] = youA ? NameB : NameA;
+        return view;
+    }
 
     static JsonObject View(RulesSnapshot snap, string seat)
     {

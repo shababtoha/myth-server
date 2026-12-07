@@ -24,6 +24,9 @@ public sealed class ServerOptions
     public int RoundLimit { get; set; } = 6;
     public int HelloTimeoutSeconds { get; set; } = 5;
     public int MatchRetentionSeconds { get; set; } = 600;
+    public int RematchWindowSeconds { get; set; } = 60;
+    public string PublicBaseUrl { get; set; } = "";
+    public bool TrustProxy { get; set; }
 }
 
 public interface IClock

@@ -86,17 +86,24 @@ public sealed class HmacTokenService : ITokenService
 
 public static class DisplayNames
 {
-    public static string Clean(string? raw)
+    public const int MinLength = 3;
+    public const int MaxLength = 16;
+
+    public static bool TryNormalize(string? raw, out string name, out string error)
     {
-        if (string.IsNullOrWhiteSpace(raw)) return "Wanderer";
-        var trimmed = raw.Trim();
-        var buffer = new StringBuilder(trimmed.Length);
-        foreach (var ch in trimmed)
+        name = (raw ?? "").Trim();
+        if (name.Length < MinLength || name.Length > MaxLength)
         {
-            if (char.IsLetterOrDigit(ch) || ch is ' ' or '-' or '_' or '\'') buffer.Append(ch);
+            error = "Display name must be 3 to 16 characters after trimming.";
+            return false;
         }
-        var name = buffer.ToString().Trim();
-        if (name.Length == 0) return "Wanderer";
-        return name.Length <= 24 ? name : name[..24];
+        foreach (var ch in name)
+        {
+            if (char.IsLetterOrDigit(ch) || ch is ' ' or '_' or '-') continue;
+            error = "Display name may use letters, digits, spaces, underscores, and hyphens.";
+            return false;
+        }
+        error = "";
+        return true;
     }
 }

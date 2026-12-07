@@ -30,7 +30,21 @@ public sealed class GameCoordinator : IGameCoordinator
         public string? QueueMode;
         public string? RoomCode;
         public string? MatchId;
+        public string? RematchId;
         public ChannelWriter<Envelope>? Sink;
+    }
+
+    sealed class RematchOffer
+    {
+        public required string MatchId;
+        public required string Mode;
+        public required PlayerRecord First;
+        public required PlayerRecord Second;
+        public DateTimeOffset ExpiresAt;
+        public bool FirstAccepted;
+        public bool SecondAccepted;
+        public bool Closed;
+        public CancellationTokenSource Timer = new();
     }
 
     readonly IPlayerRepository _players;
@@ -43,6 +57,7 @@ public sealed class GameCoordinator : IGameCoordinator
     readonly ILogger<GameCoordinator> _logger;
     readonly Dictionary<string, Presence> _presence = new(StringComparer.Ordinal);
     readonly Dictionary<string, MatchActor> _matches = new(StringComparer.Ordinal);
+    readonly Dictionary<string, RematchOffer> _rematches = new(StringComparer.Ordinal);
     readonly object _gate = new();
     int _seeds;
 
@@ -90,6 +105,7 @@ public sealed class GameCoordinator : IGameCoordinator
                 ["protocol"] = Codec.Version,
                 ["heartbeatSeconds"] = _options.HeartbeatIntervalSeconds,
                 ["matchId"] = presence.MatchId,
+                ["rematchMatchId"] = presence.RematchId,
                 ["roomCode"] = presence.RoomCode,
                 ["queued"] = presence.QueueMode
             };
@@ -113,6 +129,8 @@ public sealed class GameCoordinator : IGameCoordinator
                 Msg.RoomJoin => JoinRoom(player, id, JsonRead.String(payload, "code") ?? ""),
                 Msg.RoomLeave => LeaveRoom(player.Id, id),
                 Msg.RoomStart => await StartRoomAsync(player, id, sink, ct),
+                Msg.MatchRematch => await RematchAsync(player, id, ct),
+                Msg.MatchLeave or Msg.MatchConcede => await LeaveOrConcedeAsync(player, type, id, payload, ct),
                 Msg.MatchMulligan or Msg.MatchPlay or Msg.MatchTarget or Msg.MatchFinish or Msg.MatchMove
                     or Msg.MatchResurrect or Msg.MatchForecast or Msg.MatchDiscard or Msg.MatchSkip
                     or Msg.MatchPass or Msg.MatchForfeit => await MatchCommandAsync(player.Id, type, id, payload, ct),
@@ -151,6 +169,8 @@ public sealed class GameCoordinator : IGameCoordinator
             }
             roomCode = presence.RoomCode;
             matchId = presence.MatchId;
+            if (matchId == null && presence.RematchId != null)
+                CloseRematch(presence.RematchId, "disconnected", playerId);
             if (roomCode != null && matchId == null)
             {
                 var room = _rooms.FindByPlayer(playerId);
@@ -187,6 +207,7 @@ public sealed class GameCoordinator : IGameCoordinator
         {
             var presence = Require(player.Id);
             presence.Sink = sink;
+            if (presence.RematchId != null) CloseRematch(presence.RematchId, "queued", player.Id);
             if (presence.MatchId != null) return Envelope.Error(id, Err.AlreadyInMatch, "Leave the current match before queueing.", presence.MatchId);
             if (presence.RoomCode != null) return Envelope.Error(id, Err.AlreadyInRoom, "Leave the friend room before queueing.");
             if (presence.QueueMode != null) return Envelope.Error(id, Err.AlreadyQueued, "You are already in a queue.");
@@ -319,6 +340,83 @@ public sealed class GameCoordinator : IGameCoordinator
         return Envelope.Result(id, type, new JsonObject { ["accepted"] = true }, match.Id);
     }
 
+    async Task<Envelope> LeaveOrConcedeAsync(PlayerRecord player, string type, string id, JsonNode? payload, CancellationToken ct)
+    {
+        string? rematchId;
+        lock (_gate)
+        {
+            var presence = Require(player.Id);
+            if (presence.MatchId != null) rematchId = null;
+            else if (presence.RematchId != null) rematchId = presence.RematchId;
+            else return Envelope.Error(id, Err.NotInMatch, "You are not in a match.");
+        }
+        if (rematchId != null)
+        {
+            CloseRematch(rematchId, type == Msg.MatchConcede ? "concede" : "left", player.Id);
+            return Envelope.Result(id, type, new JsonObject { ["accepted"] = true, ["rematch"] = false }, rematchId);
+        }
+        return await MatchCommandAsync(player.Id, type, id, payload, ct);
+    }
+
+    async Task<Envelope> RematchAsync(PlayerRecord player, string id, CancellationToken ct)
+    {
+        PlayerRecord? first = null;
+        PlayerRecord? second = null;
+        string? mode = null;
+        string? previous = null;
+        lock (_gate)
+        {
+            var presence = Require(player.Id);
+            if (presence.MatchId != null)
+                return Envelope.Error(id, Err.Phase, "Finish the current match before asking for a rematch.");
+            if (presence.RematchId == null || !_rematches.TryGetValue(presence.RematchId, out var offer) || offer.Closed)
+                return Envelope.Error(id, Err.Phase, "There is no open rematch for this match.");
+            var seatA = offer.First.Id == player.Id;
+            if (!seatA && offer.Second.Id != player.Id)
+                return Envelope.Error(id, Err.NotInMatch, "You are not in that rematch.");
+            if (seatA) offer.FirstAccepted = true;
+            else offer.SecondAccepted = true;
+            var both = offer.FirstAccepted && offer.SecondAccepted;
+            Notify(offer, Msg.RematchRequested, new JsonObject
+            {
+                ["matchId"] = offer.MatchId,
+                ["seat"] = seatA ? "a" : "b",
+                ["playerId"] = player.Id,
+                ["displayName"] = player.DisplayName,
+                ["name"] = player.DisplayName,
+                ["expiresAt"] = offer.ExpiresAt.ToString("O")
+            });
+            if (!both)
+            {
+                return Envelope.Result(id, Msg.MatchRematch, new JsonObject
+                {
+                    ["accepted"] = true,
+                    ["waiting"] = true,
+                    ["matchId"] = offer.MatchId,
+                    ["expiresAt"] = offer.ExpiresAt.ToString("O")
+                }, offer.MatchId);
+            }
+            offer.Closed = true;
+            offer.Timer.Cancel();
+            _rematches.Remove(offer.MatchId);
+            ClearRematch(offer.First.Id, offer.MatchId);
+            ClearRematch(offer.Second.Id, offer.MatchId);
+            first = offer.First;
+            second = offer.Second;
+            mode = offer.Mode;
+            previous = offer.MatchId;
+        }
+        var matchId = await BeginMatchAsync(first!, second!, mode!, ct, previous);
+        return Envelope.Result(id, Msg.MatchRematch, new JsonObject
+        {
+            ["accepted"] = true,
+            ["waiting"] = false,
+            ["matched"] = true,
+            ["matchId"] = matchId,
+            ["previousMatchId"] = previous
+        }, matchId);
+    }
+
     async Task<Envelope> ResumeAsync(string playerId, string id, JsonNode? payload, ChannelWriter<Envelope> sink, CancellationToken ct)
     {
         MatchActor? match;
@@ -354,7 +452,7 @@ public sealed class GameCoordinator : IGameCoordinator
         }, match.Id);
     }
 
-    async Task<string> BeginMatchAsync(PlayerRecord first, PlayerRecord second, string mode, CancellationToken ct)
+    async Task<string> BeginMatchAsync(PlayerRecord first, PlayerRecord second, string mode, CancellationToken ct, string? previousMatchId = null)
     {
         ChannelWriter<Envelope>? sinkA;
         ChannelWriter<Envelope>? sinkB;
@@ -368,6 +466,7 @@ public sealed class GameCoordinator : IGameCoordinator
             TimeSpan.FromSeconds(_options.MulliganTimeoutSeconds),
             TimeSpan.FromSeconds(_options.DisconnectGraceSeconds),
             _logger, _journal);
+        actor.OnFinished = ReleaseForRematch;
         _journal.Begin(new StoredMatch(
             id, mode,
             first.Id, first.DisplayName, first.Rating,
@@ -398,14 +497,22 @@ public sealed class GameCoordinator : IGameCoordinator
             var self = playerId == first.Id ? first : second;
             var other = playerId == first.Id ? second : first;
             var type = mode == "private" ? Msg.RoomStarted : Msg.QueueMatched;
-            return Envelope.Event(type, new JsonObject
+            var body = new JsonObject
             {
                 ["matchId"] = id,
                 ["mode"] = mode,
                 ["yourSeat"] = seat,
-                ["opponent"] = new JsonObject { ["playerId"] = other.Id, ["displayName"] = other.DisplayName },
-                ["you"] = new JsonObject { ["playerId"] = self.Id, ["displayName"] = self.DisplayName }
-            });
+                ["yourName"] = self.DisplayName,
+                ["opponentName"] = other.DisplayName,
+                ["opponent"] = new JsonObject { ["playerId"] = other.Id, ["displayName"] = other.DisplayName, ["name"] = other.DisplayName },
+                ["you"] = new JsonObject { ["playerId"] = self.Id, ["displayName"] = self.DisplayName, ["name"] = self.DisplayName }
+            };
+            if (previousMatchId != null)
+            {
+                body["rematch"] = true;
+                body["previousMatchId"] = previousMatchId;
+            }
+            return Envelope.Event(type, body);
         }, ct);
         await actor.StartAsync(ct);
         _ = ObserveEnd(actor);
@@ -436,6 +543,7 @@ public sealed class GameCoordinator : IGameCoordinator
             _matches.Remove(actor.Id);
             ClearMatch(actor.PlayerA, actor.Id);
             ClearMatch(actor.PlayerB, actor.Id);
+            if (_rematches.ContainsKey(actor.Id)) CloseRematch(actor.Id, "expired", null);
         }
     }
 
@@ -491,11 +599,105 @@ public sealed class GameCoordinator : IGameCoordinator
             presence.MatchId = null;
     }
 
+    void ClearRematch(string playerId, string matchId)
+    {
+        if (_presence.TryGetValue(playerId, out var presence) && presence.RematchId == matchId)
+            presence.RematchId = null;
+    }
+
+    void ReleaseForRematch(MatchActor actor)
+    {
+        RematchOffer offer;
+        lock (_gate)
+        {
+            ClearMatch(actor.PlayerA, actor.Id);
+            ClearMatch(actor.PlayerB, actor.Id);
+            if (_rematches.ContainsKey(actor.Id)) return;
+            if (!_presence.TryGetValue(actor.PlayerA, out var seatA) || !_presence.TryGetValue(actor.PlayerB, out var seatB))
+                return;
+            var window = TimeSpan.FromSeconds(Math.Max(1, _options.RematchWindowSeconds));
+            offer = new RematchOffer
+            {
+                MatchId = actor.Id,
+                Mode = actor.Mode,
+                First = seatA.Player,
+                Second = seatB.Player,
+                ExpiresAt = _clock.UtcNow.Add(window)
+            };
+            _rematches[actor.Id] = offer;
+            seatA.RematchId = actor.Id;
+            seatB.RematchId = actor.Id;
+        }
+        _ = ExpireRematchAsync(offer);
+    }
+
+    async Task ExpireRematchAsync(RematchOffer offer)
+    {
+        try
+        {
+            var delay = offer.ExpiresAt - _clock.UtcNow;
+            if (delay < TimeSpan.Zero) delay = TimeSpan.Zero;
+            await Task.Delay(delay, offer.Timer.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        CloseRematch(offer.MatchId, "timeout", null);
+    }
+
+    void CloseRematch(string matchId, string reason, string? byPlayerId)
+    {
+        lock (_gate)
+        {
+            if (!_rematches.TryGetValue(matchId, out var offer) || offer.Closed) return;
+            offer.Closed = true;
+            offer.Timer.Cancel();
+            _rematches.Remove(matchId);
+            ClearRematch(offer.First.Id, matchId);
+            ClearRematch(offer.Second.Id, matchId);
+            var type = reason == "timeout" ? Msg.RematchTimeout : Msg.RematchDeclined;
+            string? seat = null;
+            string? name = null;
+            if (byPlayerId == offer.First.Id)
+            {
+                seat = "a";
+                name = offer.First.DisplayName;
+            }
+            else if (byPlayerId == offer.Second.Id)
+            {
+                seat = "b";
+                name = offer.Second.DisplayName;
+            }
+            var note = new JsonObject { ["matchId"] = matchId, ["reason"] = reason };
+            if (seat != null)
+            {
+                note["seat"] = seat;
+                note["playerId"] = byPlayerId;
+                note["displayName"] = name;
+                note["name"] = name;
+            }
+            Notify(offer, type, note);
+        }
+    }
+
+    void Notify(RematchOffer offer, string type, JsonObject payload)
+    {
+        Send(offer.First.Id, type, payload);
+        Send(offer.Second.Id, type, payload);
+    }
+
+    void Send(string playerId, string type, JsonNode payload)
+    {
+        if (_presence.TryGetValue(playerId, out var presence))
+            presence.Sink?.TryWrite(Envelope.Event(type, payload.DeepClone()));
+    }
+
     static JsonObject RoomPayload(FriendRoom room) => new()
     {
         ["roomId"] = room.Id,
         ["code"] = room.Code,
-        ["host"] = new JsonObject { ["playerId"] = room.Host.Id, ["displayName"] = room.Host.DisplayName },
-        ["guest"] = room.Guest == null ? null : new JsonObject { ["playerId"] = room.Guest.Id, ["displayName"] = room.Guest.DisplayName }
+        ["host"] = new JsonObject { ["playerId"] = room.Host.Id, ["displayName"] = room.Host.DisplayName, ["name"] = room.Host.DisplayName },
+        ["guest"] = room.Guest == null ? null : new JsonObject { ["playerId"] = room.Guest.Id, ["displayName"] = room.Guest.DisplayName, ["name"] = room.Guest.DisplayName }
     };
 }

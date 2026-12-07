@@ -1,0 +1,23 @@
+FROM mcr.microsoft.com/dotnet/sdk:8.0-alpine AS build
+WORKDIR /src
+COPY Directory.Build.props ./
+COPY src/Godwoven.Protocol/ src/Godwoven.Protocol/
+COPY src/Godwoven.Rules/ src/Godwoven.Rules/
+COPY src/Godwoven.Persistence/ src/Godwoven.Persistence/
+COPY src/Godwoven.Server/ src/Godwoven.Server/
+COPY vendor/godwoven/ vendor/godwoven/
+RUN dotnet publish src/Godwoven.Server/Godwoven.Server.csproj -c Release -o /app /p:UseAppHost=false
+
+FROM mcr.microsoft.com/dotnet/aspnet:8.0-alpine
+RUN apk add --no-cache wget
+WORKDIR /app
+COPY --from=build /app .
+ENV ASPNETCORE_URLS=http://+:8080 \
+    ASPNETCORE_ENVIRONMENT=Production \
+    DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 \
+    DOTNET_NOLOGO=1
+EXPOSE 8080
+USER $APP_UID
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=5 \
+    CMD wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1
+ENTRYPOINT ["dotnet", "Godwoven.Server.dll"]
