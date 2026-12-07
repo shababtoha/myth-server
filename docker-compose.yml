@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-godwoven}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-godwoven}
+      POSTGRES_DB: ${POSTGRES_DB:-godwoven}
+    volumes:
+      - godwoven-pg:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  godwoven:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      Auth__SigningKey: dev-only-change-me-please-use-32b-or-more
+      ConnectionStrings__Godwoven: Host=postgres;Port=5432;Database=${POSTGRES_DB:-godwoven};Username=${POSTGRES_USER:-godwoven};Password=${POSTGRES_PASSWORD:-godwoven}
+
+volumes:
+  godwoven-pg:

@@ -1,0 +1,94 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 52819eddc459a544fa27160c1db6f169, type: 3}
+  m_Name: Velites
+  m_EditorClassIdentifier: Assembly-CSharp::Godwoven.CardDefinition
+  cardId: RO02
+  displayName: VELITES
+  subtitle: SHIELD AND JAVELIN
+  faction: ROMAN
+  tier: COMMON HUMAN
+  classTag: Human
+  artwork: {fileID: 21300000, guid: 62d64a74d7277c94cb4343c10b85fdde, type: 3}
+  artworkCrop:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 1
+    height: 1
+  cardLevel: 1
+  borderStyle: {fileID: 11400000, guid: 3f452d758a9b488899d9ddd2bf3feb8b, type: 2}
+  motionProfile: {fileID: 11400000, guid: c738effc2f044a889b4c79cc138b90e3, type: 2}
+  energyCost: 2
+  basePower: 2
+  lightningImmune: 0
+  lightningResistance: 0
+  waterResistance: 0
+  waterImmune: 0
+  arcaneResistance: 0
+  passiveKind: 0
+  armor: 0
+  passiveText: None.
+  abilityText: Skirmish alongside a Legionary, or reinforce one for a later strike.
+  offense:
+    displayName: Shield and Javelin
+    rulesText: "If an unsilenced allied Legionary is here, Boost these Velites by 1. Deal 1 Physical damage to up to one enemy here, plus these Velites\u2019 Boost (maximum +2 damage). If the hit removes Power, you may move the Velites to your other lane."
+    effect: 46
+    norseAbility: 0
+    romanAbility: 0
+    targetScope: 0
+    targetClass: 0
+    targetFaction: 
+    targetCardId: 
+    synergyPartnerIds:
+    - RO01
+    moveAfterDamage: 1
+    minTargets: 0
+    maxTargets: 1
+    targetsOtherAllies: 0
+    requiresDistinctTargets: 0
+    damageType: 0
+    amount: 1
+    secondaryAmount: 0
+    bonusThreshold: 0
+    bonusAmount: 0
+    duration: 0
+    destinationScope: 0
+    resetStatusesOnRevival: 0
+    triggerOnPlayOnRevival: 0
+    resurrectionsPerCopy: 0
+  support:
+    displayName: Screen the Infantry
+    rulesText: Boost up to one unsilenced allied Legionary here by 1.
+    effect: 10
+    norseAbility: 0
+    romanAbility: 0
+    targetScope: 1
+    targetClass: 1
+    targetFaction: 
+    targetCardId: RO01
+    synergyPartnerIds: []
+    moveAfterDamage: 0
+    minTargets: 0
+    maxTargets: 1
+    targetsOtherAllies: 1
+    requiresDistinctTargets: 0
+    damageType: 0
+    amount: 1
+    secondaryAmount: 0
+    bonusThreshold: 0
+    bonusAmount: 0
+    duration: 0
+    destinationScope: 0
+    resetStatusesOnRevival: 0
+    triggerOnPlayOnRevival: 0
+    resurrectionsPerCopy: 0

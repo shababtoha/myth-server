@@ -1,0 +1,82 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 52819eddc459a544fa27160c1db6f169, type: 3}
+  m_Name: Odin
+  m_EditorClassIdentifier: Assembly-CSharp::Godwoven.CardDefinition
+  cardId: NO15
+  displayName: ODIN
+  subtitle: ODIN
+  faction: NORSE
+  tier: GOD
+  classTag: God
+  artwork: {fileID: 21300000, guid: ca9018065e109d947b7544b83263bcc8, type: 3}
+  artworkCrop:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 1
+    height: 1
+  cardLevel: 1
+  borderStyle: {fileID: 11400000, guid: 3f452d758a9b488899d9ddd2bf3feb8b, type: 2}
+  motionProfile: {fileID: 11400000, guid: c738effc2f044a889b4c79cc138b90e3, type: 2}
+  energyCost: 5
+  basePower: 5
+  lightningImmune: 1
+  lightningResistance: 0
+  waterResistance: 0
+  waterImmune: 0
+  passiveKind: 0
+  armor: 0
+  passiveText: None.
+  abilityText: 'Choose one mode on play. Thunderbolt: Deal 4 Lightning damage to one enemy in this lane, then 2 to a different enemy remaining there. Stormguard: Give Ward to up to two other allies in this lane.'
+  offense:
+    displayName: Gungnir and Foresight
+    rulesText: Pay 2 Power, deal 3 Physical damage to up to one enemy in this lane ignoring Armor, then Forecast 2.
+    effect: 45
+    norseAbility: 16
+    targetScope: 0
+    targetClass: 0
+    minTargets: 0
+    maxTargets: 1
+    targetsOtherAllies: 0
+    requiresDistinctTargets: 0
+    damageType: 0
+    amount: 0
+    secondaryAmount: 0
+    bonusThreshold: 0
+    bonusAmount: 0
+    duration: 0
+    destinationScope: 0
+    resetStatusesOnRevival: 0
+    triggerOnPlayOnRevival: 0
+    resurrectionsPerCopy: 0
+  support:
+    displayName: Wisdom at a Price
+    rulesText: Pay 2 Power. Draw two mortals, resolving the hand limit after each draw, then put one mortal from your hand on the bottom of your deck if any is present; this return is mandatory. Boost up to one other allied Hero in this lane by 1 independently.
+    effect: 45
+    norseAbility: 17
+    targetScope: 0
+    targetClass: 0
+    minTargets: 0
+    maxTargets: 1
+    targetsOtherAllies: 0
+    requiresDistinctTargets: 0
+    damageType: 0
+    amount: 0
+    secondaryAmount: 0
+    bonusThreshold: 0
+    bonusAmount: 0
+    duration: 0
+    destinationScope: 0
+    resetStatusesOnRevival: 0
+    triggerOnPlayOnRevival: 0
+    resurrectionsPerCopy: 0

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>Godwoven.Protocol</RootNamespace>
+    <Description>Shared WebSocket message contract for the Godwoven server and tools.</Description>
+  </PropertyGroup>
+  <!--
+    Wire contracts only. Do not add ASP.NET Core, YamlDotNet, or UnityEngine here.
+    This project is the piece that moves into myth-shared (netstandard2.1) and comes
+    back as a git submodule plus a ProjectReference.
+  -->
+</Project>
