@@ -1,13 +1,13 @@
 using Godwoven.Persistence;
-using Godwoven.Protocol;
-using Codec = Godwoven.Protocol.Protocol;
+using Yggdrasil.Catalog;
+using Yggdrasil.Protocol;
+using Codec = Yggdrasil.Protocol.Protocol;
 using Godwoven.Server;
 using Godwoven.Server.Auth;
 using Godwoven.Server.Matches;
 using Godwoven.Server.Matchmaking;
 using Godwoven.Server.Observability;
 using Godwoven.Server.Rooms;
-using Godwoven.Server.Rules;
 using Godwoven.Server.Stores;
 using Godwoven.Server.Transport;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -120,14 +120,14 @@ app.MapGet("/", (IOptions<ServerOptions> serverOptions) =>
             socketBase = "ws://" + socketBase["http://".Length..];
         socketUrl = socketBase + "/ws";
     }
-    return Results.Ok(new
+    return Results.Json(new ServiceInfo
     {
-        service = "godwoven",
-        protocol = Codec.Version,
-        websocket = "/ws",
-        publicBaseUrl = string.IsNullOrEmpty(publicBase) ? null : publicBase,
-        websocketUrl = socketUrl
-    });
+        Service = "godwoven",
+        Protocol = Codec.Version,
+        Websocket = "/ws",
+        PublicBaseUrl = string.IsNullOrEmpty(publicBase) ? null : publicBase,
+        WebsocketUrl = socketUrl
+    }, ProtocolJsonContext.Default.ServiceInfo);
 });
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 app.MapGet("/ready", (ServerMetrics metrics) => metrics.Draining
@@ -137,18 +137,18 @@ app.MapGet("/metrics", (ServerMetrics metrics) => Results.Text(metrics.Prometheu
 app.MapPost("/v1/auth/guest", async (GuestBody body, ITokenService tokens, IPlayerRepository players, IClock clock, IOptions<AuthOptions> options, CancellationToken cancellationToken) =>
 {
     if (!DisplayNames.TryNormalize(body.DisplayName, out var name, out var nameError))
-        return Results.BadRequest(new { code = Err.DisplayName, message = nameError });
+        return Results.Json(new ErrorPayload { Code = Err.DisplayName, Message = nameError }, ProtocolJsonContext.Default.ErrorPayload, statusCode: StatusCodes.Status400BadRequest);
     var id = Guid.NewGuid().ToString("N");
     await players.GetOrCreateAsync(new TokenIdentity(id, name), cancellationToken);
     var token = tokens.Issue(id, name);
     var hours = Math.Clamp(options.Value.TokenLifetimeHours, 1, 24 * 30);
-    return Results.Ok(new
+    return Results.Json(new GuestAuthResponse
     {
-        accessToken = token,
-        playerId = id,
-        displayName = name,
-        expiresAt = clock.UtcNow.AddHours(hours)
-    });
+        AccessToken = token,
+        PlayerId = id,
+        DisplayName = name,
+        ExpiresAt = clock.UtcNow.AddHours(hours).ToString("O")
+    }, ProtocolJsonContext.Default.GuestAuthResponse);
 });
 app.Map("/ws", (HttpContext context, GameGateway gateway) => gateway.HandleAsync(context));
 

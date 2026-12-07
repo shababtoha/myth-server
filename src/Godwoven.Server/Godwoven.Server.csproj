@@ -4,15 +4,12 @@
     <RootNamespace>Godwoven.Server</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\Godwoven.Protocol\Godwoven.Protocol.csproj" />
-    <ProjectReference Include="..\Godwoven.Rules\Godwoven.Rules.csproj" />
+    <ProjectReference Include="..\..\external\yggdrasil\Yggdrasil\Runtime\Rules\Yggdrasil.Rules.csproj" />
+    <ProjectReference Include="..\..\external\yggdrasil\Yggdrasil\Runtime\Protocol\Yggdrasil.Protocol.csproj" />
+    <ProjectReference Include="..\..\external\yggdrasil\Yggdrasil\Runtime\Catalog\Yggdrasil.Catalog.csproj" />
     <ProjectReference Include="..\Godwoven.Persistence\Godwoven.Persistence.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.2.1" />
-    <PackageReference Include="YamlDotNet" Version="16.3.0" />
-  </ItemGroup>
-  <ItemGroup>
-    <Content Include="..\..\vendor\godwoven\content\**\*.*" CopyToOutputDirectory="PreserveNewest" Link="content\%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

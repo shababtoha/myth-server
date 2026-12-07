@@ -145,7 +145,7 @@ The process has to stay running. A match dies if the host sleeps or the free tie
 
 - A small always-on VPS (any provider you already use) is the straightforward place for this compose file and Caddy.
 - Oracle Cloud's Always Free ARM instance is large enough for one server and Postgres if you can get a capacity reservation. Install Docker and follow the steps above.
-- Fly.io, Render, and similar free web tiers often sleep or drop long WebSockets. They are a poor fit for a live match.
+- A free web tier that sleeps will drop a live match. A paid Render web service can run `Dockerfile.prod`. Render clones submodules, and `external/yggdrasil` is the public `https://github.com/shababtoha/yggdrasil.git` URL. The process listens on `$PORT` when Render sets it, and on 8080 otherwise. Set the health check path to `GET /health`. Required environment: `Auth__SigningKey` (at least 32 bytes, not the development key) and `ConnectionStrings__Godwoven` (the Postgres connection string). Set `Server__PublicBaseUrl` to the public `https` origin so `GET /` returns `websocketUrl`.
 - A home machine with a tunnel works for a private test. It is not a public match host unless the tunnel and the machine stay up.
 
 Android and Windows clients do not need a store listing to talk to your host. Ship the APK or the Windows build with `PUBLIC_BASE_URL` baked in as the `wss` origin.

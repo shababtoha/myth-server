@@ -16,6 +16,7 @@
     <ProjectReference Include="..\..\src\Godwoven.Client\Godwoven.Client.csproj" />
     <ProjectReference Include="..\..\src\Godwoven.Persistence\Godwoven.Persistence.csproj" />
     <ProjectReference Include="..\..\src\Godwoven.Server\Godwoven.Server.csproj" />
-    <ProjectReference Include="..\..\src\Godwoven.Protocol\Godwoven.Protocol.csproj" />
+    <ProjectReference Include="..\..\external\yggdrasil\Yggdrasil\Runtime\Protocol\Yggdrasil.Protocol.csproj" />
+    <ProjectReference Include="..\..\external\yggdrasil\Yggdrasil\Runtime\Catalog\Yggdrasil.Catalog.csproj" />
   </ItemGroup>
 </Project>
