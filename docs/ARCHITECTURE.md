@@ -22,21 +22,18 @@ Postgres (when ConnectionStrings:Godwoven is set)
 
 | Project | Role |
 | --- | --- |
-| `src/Godwoven.Rules` | Compiles the vendored client engine. |
-| `src/Godwoven.Protocol` | Envelope, message names, error codes. No ASP.NET. Shared with the CLI and tests. |
+| `external/yggdrasil` | `Yggdrasil.Rules`, `Yggdrasil.Protocol`, and `Yggdrasil.Catalog`. No ASP.NET and no UnityEngine. |
 | `src/Godwoven.Persistence` | EF Core model, migrations, and the match journal. No rules engine and no ASP.NET. |
-| `src/Godwoven.Server` | Host, auth, stores, matchmaking, rooms, actors, gateway, battle-catalog loader. |
+| `src/Godwoven.Server` | Host, auth, stores, matchmaking, rooms, actors, and the gateway. |
 | `src/Godwoven.Client` | WebSocket client plus a scripted seat for the battle catalog. |
 | `tools/Godwoven.Cli` | Two local guests that play a match. |
 | `tests/Godwoven.Server.Tests` | Unit tests and in-process WebSocket matches. |
 
 ## Rules sharing
 
-The client repo (`shababtoha/myth`, Unity `6000.6.5f1`) keeps the match rules as plain C# under `Assets/Godwoven/Runtime`. Its `dotnet test` project already compiles that folder, minus presentation files, with tiny Unity stubs and no editor. This server vendors that same slice at `vendor/godwoven`, pinned in `vendor/godwoven/PIN` to myth commit `fe8c584b1a0aa620d26e425a1716a4c7ab7d1ebd`.
+The rules, the wire DTOs, and the battle-card loader live in the [Yggdrasil](https://github.com/shababtoha/yggdrasil) submodule at `external/yggdrasil` (`Yggdrasil.Rules`, `Yggdrasil.Protocol`, `Yggdrasil.Catalog`, netstandard2.1, no UnityEngine). The server references those three projects. `Godwoven.Persistence` does not reference them. CI checks the submodule out with `submodules: recursive`. The submodule is pinned to `8b89008d7d3ffb66c3a5065cdb9e00102a4ad7e6`, which adds the name and rematch fields this server already sends on top of `3bbe32358ae4ad7be116d5d969429330ff725242`. It moves to tag `v0.1.0` once that tag exists.
 
-A git submodule of myth would have required CI to hold a token for the private Unity repo and would have checked out art. There is no published package. Vendoring the headless slice keeps `dotnet test` and the Docker build self-contained. `scripts/sync-rules.ps1` (and `sync-rules.sh`) copies a newer myth checkout using the client's own compile-remove list, copies the battle catalog and card assets, and rewrites `PIN`. The rules sources and the protocol contracts are moving to [shababtoha/yggdrasil](https://github.com/shababtoha/yggdrasil) (`com.godwoven.yggdrasil`, assemblies `Yggdrasil.Rules` and `Yggdrasil.Protocol`, netstandard2.1, no UnityEngine). The server will take that repo as a submodule and a `ProjectReference`. That switch is not done here. `Godwoven.Protocol` stays free of ASP.NET, and `Godwoven.Persistence` does not reference the vendored rules, so the database model does not have to change when the rules assembly does.
-
-`GodwovenRulesSession` is the only type that calls `BoardState`. The match actor depends on the snapshot and the fact list, not on engine fields. `BattleLibrary` reads `vendor/godwoven/content` (the Unity `BattleCardCatalog` plus `Cards/**/*.asset`) and builds one `CardRules` list per faction. Each match gives the two seats two of those factions, with an opening hand of 10. Grain Farmer, King Agamemnon, Loki, and Legionary stay out, matching the client. A card whose `CreateRules()` throws is omitted and logged, and its ability is not invented. The meta systems (collection, chests) stay client-side.
+`GodwovenRulesSession` is the only server type that calls `BoardState`. The match actor depends on the snapshot and the fact list, not on engine fields. `Yggdrasil.Catalog.BattleLibrary` reads `external/yggdrasil/Yggdrasil/Content~` and builds one `CardRules` list per faction. Each match gives the two seats two of those factions, with an opening hand of 10. Grain Farmer, King Agamemnon, Loki, and Legionary stay out. A card whose `CreateRules()` throws is omitted and logged. The meta systems (collection, chests) stay client-side, so this server does not reference `Yggdrasil.Meta`.
 
 Seats: engine "player" is protocol seat `a`, engine "opponent" is seat `b`. The actor calls `BeginOpponentTurn` only inside the rules session, before it builds a snapshot, so a view already shows the seat that may act.
 

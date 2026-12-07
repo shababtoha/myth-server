@@ -1,4 +1,6 @@
-using Godwoven.Protocol;
+using Yggdrasil.Catalog;
+using Yggdrasil.Protocol;
+using Yggdrasil.Rules;
 
 namespace Godwoven.Server.Rules;
 
@@ -83,12 +85,12 @@ public sealed class RulesStep
 }
 
 /// <summary>
-/// One authoritative <see cref="Godwoven.BoardState"/>. Callers serialize access;
+/// One authoritative board. Callers serialize access;
 /// the match actor is that serializer.
 /// </summary>
 public sealed class GodwovenRulesSession
 {
-    readonly Godwoven.BoardState _state;
+    readonly Yggdrasil.Rules.BoardState _state;
     readonly Random _random;
     bool _mulliganA;
     bool _mulliganB;
@@ -98,7 +100,7 @@ public sealed class GodwovenRulesSession
     string? _winner;
     string _reason = "";
 
-    GodwovenRulesSession(Godwoven.BoardState state, Random random, string openingSeat, string factionA, string factionB)
+    GodwovenRulesSession(Yggdrasil.Rules.BoardState state, Random random, string openingSeat, string factionA, string factionB)
     {
         _state = state;
         _random = random;
@@ -121,12 +123,12 @@ public sealed class GodwovenRulesSession
         if (count > 1 && factionA.Id == factionB.Id)
             factionB = library.Factions[(Index(seed, count, 0) + 1) % count];
         var hand = Math.Min(10, Math.Min(factionA.Deck.Count, factionB.Deck.Count));
-        var state = new Godwoven.BoardState(
+        var state = new Yggdrasil.Rules.BoardState(
             BattleLibrary.CopyDeck(factionA), 2, 4, useRoundEnergy: true, mirroredPractice: true,
             BattleLibrary.CopyDeck(factionB), openingHandSize: hand, openingSeed: seed);
         state.PracticeRoundLimit = Math.Clamp(roundLimit, 1, 30);
         var toss = new Random(seed);
-        var aOpens = Godwoven.CoinToss.PlayerOpens(toss);
+        var aOpens = Yggdrasil.Rules.CoinToss.PlayerOpens(toss);
         if (!state.BeginOpening()) throw new InvalidOperationException("The rules engine rejected the opening.");
         if (!state.AssignOpeningSeat(aOpens)) throw new InvalidOperationException("The rules engine rejected the coin toss.");
         return new GodwovenRulesSession(state, new Random(seed ^ 0x51A7), aOpens ? "a" : "b", factionA.Id, factionB.Id);
@@ -145,7 +147,7 @@ public sealed class GodwovenRulesSession
         var phase = PhaseName();
         var prompt = PromptSeat();
         var units = PictureUnits();
-        var ready = _state.Phase is Godwoven.BattlePhase.Ready or Godwoven.BattlePhase.Complete;
+        var ready = _state.Phase is Yggdrasil.Rules.BattlePhase.Ready or Yggdrasil.Rules.BattlePhase.Complete;
         return new RulesSnapshot
         {
             Opening = !_released && !_forfeit && !_state.PracticeEnded,
@@ -170,7 +172,7 @@ public sealed class GodwovenRulesSession
             LegalTargets = LegalTargets(),
             CanPass = prompt != null && ready && !_state.PracticeEnded && !_forfeit,
             CanFinish = _state.CanFinishAbility,
-            CanSkip = _state.Phase == Godwoven.BattlePhase.DeathChoiceTargets,
+            CanSkip = _state.Phase == Yggdrasil.Rules.BattlePhase.DeathChoiceTargets,
             ForecastChoices = _state.ForecastOptions.Count,
             Message = _state.Message ?? ""
         };
@@ -201,17 +203,17 @@ public sealed class GodwovenRulesSession
     public RulesStep Play(string seat, string cardId, string lane, int index)
     {
         if (!ReadyFor(seat, out var error)) return error;
-        if (_state.Phase is not (Godwoven.BattlePhase.Ready or Godwoven.BattlePhase.Complete))
+        if (_state.Phase is not (Yggdrasil.Rules.BattlePhase.Ready or Yggdrasil.Rules.BattlePhase.Complete))
             return Fail(Err.Phase, "Resolve the current ability before playing a card.");
         if (lane != "offense" && lane != "defense") return Fail(Err.Payload, "Lane must be offense or defense.");
         var before = Picture();
-        var row = lane == "offense" ? Godwoven.BattleRow.PlayerOffense : Godwoven.BattleRow.PlayerDefense;
-        var mode = lane == "offense" ? Godwoven.PlayMode.Offense : Godwoven.PlayMode.Support;
+        var row = lane == "offense" ? Yggdrasil.Rules.BattleRow.PlayerOffense : Yggdrasil.Rules.BattleRow.PlayerDefense;
+        var mode = lane == "offense" ? Yggdrasil.Rules.PlayMode.Offense : Yggdrasil.Rules.PlayMode.Support;
         var hand = seat == "a" ? _state.Hand : _state.OpponentHand;
         var card = hand.Find(item => item.CardId == cardId);
         if (card == null) return Fail(Err.Illegal, "That card is not in your hand.");
         var ability = card.Rules.Ability(mode).Name;
-        if (!Godwoven.BattlePlayRouter.TryPlay(_state, cardId, row, index, out var message))
+        if (!Yggdrasil.Rules.BattlePlayRouter.TryPlay(_state, cardId, row, index, out var message))
             return Fail(Err.Illegal, string.IsNullOrWhiteSpace(message) ? "The rules engine rejected that play." : message);
         var facts = new List<RulesFact>();
         var played = _state.Units.FindLast(unit => unit.CardId == cardId && unit.IsPlayer == (seat == "a") && unit.Power > 0);
@@ -235,15 +237,15 @@ public sealed class GodwovenRulesSession
         var damage = 0;
         var defeated = false;
         bool ok;
-        if (phase is Godwoven.BattlePhase.PrimaryTarget or Godwoven.BattlePhase.SecondaryTarget)
+        if (phase is Yggdrasil.Rules.BattlePhase.PrimaryTarget or Yggdrasil.Rules.BattlePhase.SecondaryTarget)
         {
             ok = _state.ResolveStrike(unitId, out damage, out defeated);
             struck = unitId;
         }
-        else if (phase == Godwoven.BattlePhase.SupportTarget) ok = _state.ApplySupport(unitId);
-        else if (phase == Godwoven.BattlePhase.DeathChoiceTargets) ok = _state.ChooseDeathTarget(unitId);
-        else if (phase == Godwoven.BattlePhase.FloodMarkTargets) ok = _state.ChooseFloodMark(unitId);
-        else if (phase == Godwoven.BattlePhase.BanishTarget) ok = _state.Banish(unitId);
+        else if (phase == Yggdrasil.Rules.BattlePhase.SupportTarget) ok = _state.ApplySupport(unitId);
+        else if (phase == Yggdrasil.Rules.BattlePhase.DeathChoiceTargets) ok = _state.ChooseDeathTarget(unitId);
+        else if (phase == Yggdrasil.Rules.BattlePhase.FloodMarkTargets) ok = _state.ChooseFloodMark(unitId);
+        else if (phase == Yggdrasil.Rules.BattlePhase.BanishTarget) ok = _state.Banish(unitId);
         else return Fail(Err.Phase, "Nothing is waiting for a target.");
         if (!ok) return Fail(Err.Illegal, string.IsNullOrWhiteSpace(_state.Message) ? "That target is not legal." : _state.Message);
         Diff(before, facts, seat, null, struck, damage, defeated);
@@ -255,7 +257,7 @@ public sealed class GodwovenRulesSession
     {
         if (!ReadyFor(seat, out var error)) return error;
         var before = Picture();
-        if (!Godwoven.BattlePlayRouter.TryFinish(_state))
+        if (!Yggdrasil.Rules.BattlePlayRouter.TryFinish(_state))
             return Fail(Err.Illegal, "This ability cannot be finished yet.");
         var facts = new List<RulesFact>();
         Diff(before, facts, seat, null, null, 0, false);
@@ -266,7 +268,7 @@ public sealed class GodwovenRulesSession
     public RulesStep Move(string seat, bool retreat)
     {
         if (!ReadyFor(seat, out var error)) return error;
-        if (_state.Phase != Godwoven.BattlePhase.SelfMoveChoice) return Fail(Err.Phase, "No move is offered.");
+        if (_state.Phase != Yggdrasil.Rules.BattlePhase.SelfMoveChoice) return Fail(Err.Phase, "No move is offered.");
         var before = Picture();
         if (!_state.ChooseSelfMove(retreat, out _)) return Fail(Err.Illegal, "The move was rejected.");
         var facts = new List<RulesFact>();
@@ -278,7 +280,7 @@ public sealed class GodwovenRulesSession
     public RulesStep Resurrect(string seat, int unitId, string lane, int slot)
     {
         if (!ReadyFor(seat, out var error)) return error;
-        if (_state.Phase != Godwoven.BattlePhase.ResurrectionTarget) return Fail(Err.Phase, "No resurrection is offered.");
+        if (_state.Phase != Yggdrasil.Rules.BattlePhase.ResurrectionTarget) return Fail(Err.Phase, "No resurrection is offered.");
         if (lane != "offense" && lane != "defense") return Fail(Err.Payload, "Lane must be offense or defense.");
         var before = Picture();
         var engineLane = lane == "offense" ? 1 : 0;
@@ -292,7 +294,7 @@ public sealed class GodwovenRulesSession
     public RulesStep Forecast(string seat, int index, bool bottom)
     {
         if (!ReadyFor(seat, out var error)) return error;
-        if (_state.Phase != Godwoven.BattlePhase.ForecastChoice) return Fail(Err.Phase, "No forecast is offered.");
+        if (_state.Phase != Yggdrasil.Rules.BattlePhase.ForecastChoice) return Fail(Err.Phase, "No forecast is offered.");
         var before = Picture();
         if (!_state.ChooseForecast(index, bottom)) return Fail(Err.Illegal, "That forecast choice is not legal.");
         var facts = new List<RulesFact> { new AbilityTriggered(seat, "", "Forecast", _state.Message ?? "Forecast") };
@@ -304,7 +306,7 @@ public sealed class GodwovenRulesSession
     public RulesStep Discard(string seat, int index)
     {
         if (!ReadyFor(seat, out var error)) return error;
-        if (_state.Phase != Godwoven.BattlePhase.MortalHandChoice) return Fail(Err.Phase, "No discard is offered.");
+        if (_state.Phase != Yggdrasil.Rules.BattlePhase.MortalHandChoice) return Fail(Err.Phase, "No discard is offered.");
         if (!_state.ChooseMortalHand(index)) return Fail(Err.Illegal, "That discard is not legal.");
         var facts = new List<RulesFact>();
         Bound(seat, "discarded", facts, turnComplete: !Prompting());
@@ -314,7 +316,7 @@ public sealed class GodwovenRulesSession
     public RulesStep Skip(string seat)
     {
         if (!ReadyFor(seat, out var error)) return error;
-        if (_state.Phase != Godwoven.BattlePhase.DeathChoiceTargets) return Fail(Err.Phase, "Nothing can be skipped.");
+        if (_state.Phase != Yggdrasil.Rules.BattlePhase.DeathChoiceTargets) return Fail(Err.Phase, "Nothing can be skipped.");
         var before = Picture();
         if (!_state.ChooseDeathTarget(null)) return Fail(Err.Illegal, "The skip was rejected.");
         var facts = new List<RulesFact>();
@@ -326,9 +328,9 @@ public sealed class GodwovenRulesSession
     public RulesStep Pass(string seat)
     {
         if (!ReadyFor(seat, out var error)) return error;
-        if (_state.Phase is not (Godwoven.BattlePhase.Ready or Godwoven.BattlePhase.Complete))
+        if (_state.Phase is not (Yggdrasil.Rules.BattlePhase.Ready or Yggdrasil.Rules.BattlePhase.Complete))
             return Fail(Err.Phase, "Resolve the current ability before passing.");
-        bool ok = seat == "b" ? _state.PassOpponentTurn() : Godwoven.BattlePlayRouter.Pass(_state);
+        bool ok = seat == "b" ? _state.PassOpponentTurn() : Yggdrasil.Rules.BattlePlayRouter.Pass(_state);
         if (!ok) return Fail(Err.Illegal, string.IsNullOrWhiteSpace(_state.Message) ? "Pass is not legal." : _state.Message);
         var facts = new List<RulesFact>();
         Bound(seat, "passed", facts, turnComplete: true);
@@ -357,18 +359,18 @@ public sealed class GodwovenRulesSession
         Align();
         if (PromptSeat() != seat) return Fail(Err.NotYourTurn, "That seat is not on the clock.");
         var phase = _state.Phase;
-        if (phase is Godwoven.BattlePhase.Ready or Godwoven.BattlePhase.Complete) return Pass(seat);
-        if (phase == Godwoven.BattlePhase.SelfMoveChoice) return Move(seat, false);
-        if (phase == Godwoven.BattlePhase.DeathChoiceTargets) return Skip(seat);
-        if (phase == Godwoven.BattlePhase.ForecastChoice) return Forecast(seat, 0, false);
-        if (phase == Godwoven.BattlePhase.MortalHandChoice) return Discard(seat, 0);
-        if (phase == Godwoven.BattlePhase.ResurrectionTarget)
+        if (phase is Yggdrasil.Rules.BattlePhase.Ready or Yggdrasil.Rules.BattlePhase.Complete) return Pass(seat);
+        if (phase == Yggdrasil.Rules.BattlePhase.SelfMoveChoice) return Move(seat, false);
+        if (phase == Yggdrasil.Rules.BattlePhase.DeathChoiceTargets) return Skip(seat);
+        if (phase == Yggdrasil.Rules.BattlePhase.ForecastChoice) return Forecast(seat, 0, false);
+        if (phase == Yggdrasil.Rules.BattlePhase.MortalHandChoice) return Discard(seat, 0);
+        if (phase == Yggdrasil.Rules.BattlePhase.ResurrectionTarget)
         {
             var fallen = LegalTargets().FirstOrDefault();
             if (fallen != 0) return Resurrect(seat, fallen, "offense", 0);
         }
         var target = LegalTargets().FirstOrDefault();
-        if (target != 0 && LegalTargets().Count > 0 && phase != Godwoven.BattlePhase.ResurrectionTarget)
+        if (target != 0 && LegalTargets().Count > 0 && phase != Yggdrasil.Rules.BattlePhase.ResurrectionTarget)
             return Target(seat, target);
         if (_state.CanFinishAbility) return Finish(seat);
         return Forfeit(seat, "timeout");
@@ -433,31 +435,31 @@ public sealed class GodwovenRulesSession
     string? PromptSeat()
     {
         if (_forfeit || _state.PracticeEnded || !_released) return null;
-        if (_state.Phase == Godwoven.BattlePhase.DeathChoiceTargets)
+        if (_state.Phase == Yggdrasil.Rules.BattlePhase.DeathChoiceTargets)
             return _state.DeathChoosingPlayer ? "a" : "b";
         if (!_state.ActingPlayer) return "b";
         return "a";
     }
 
-    bool Prompting() => _state.Phase is Godwoven.BattlePhase.PrimaryTarget
-        or Godwoven.BattlePhase.SecondaryTarget
-        or Godwoven.BattlePhase.SupportTarget
-        or Godwoven.BattlePhase.SelfMoveChoice
-        or Godwoven.BattlePhase.ResurrectionTarget
-        or Godwoven.BattlePhase.DeathChoiceTargets
-        or Godwoven.BattlePhase.FloodMarkTargets
-        or Godwoven.BattlePhase.BanishTarget
-        or Godwoven.BattlePhase.ForecastChoice
-        or Godwoven.BattlePhase.MortalHandChoice
-        or Godwoven.BattlePhase.PlaceZeus;
+    bool Prompting() => _state.Phase is Yggdrasil.Rules.BattlePhase.PrimaryTarget
+        or Yggdrasil.Rules.BattlePhase.SecondaryTarget
+        or Yggdrasil.Rules.BattlePhase.SupportTarget
+        or Yggdrasil.Rules.BattlePhase.SelfMoveChoice
+        or Yggdrasil.Rules.BattlePhase.ResurrectionTarget
+        or Yggdrasil.Rules.BattlePhase.DeathChoiceTargets
+        or Yggdrasil.Rules.BattlePhase.FloodMarkTargets
+        or Yggdrasil.Rules.BattlePhase.BanishTarget
+        or Yggdrasil.Rules.BattlePhase.ForecastChoice
+        or Yggdrasil.Rules.BattlePhase.MortalHandChoice
+        or Yggdrasil.Rules.BattlePhase.PlaceZeus;
 
     List<int> LegalTargets()
     {
-        if (_state.Phase is Godwoven.BattlePhase.PrimaryTarget or Godwoven.BattlePhase.SecondaryTarget or Godwoven.BattlePhase.SupportTarget or Godwoven.BattlePhase.FloodMarkTargets)
+        if (_state.Phase is Yggdrasil.Rules.BattlePhase.PrimaryTarget or Yggdrasil.Rules.BattlePhase.SecondaryTarget or Yggdrasil.Rules.BattlePhase.SupportTarget or Yggdrasil.Rules.BattlePhase.FloodMarkTargets)
             return _state.Units.Where(unit => _state.CanTarget(unit)).Select(unit => unit.Id).ToList();
-        if (_state.Phase == Godwoven.BattlePhase.ResurrectionTarget)
+        if (_state.Phase == Yggdrasil.Rules.BattlePhase.ResurrectionTarget)
             return _state.Fallen.Where(_state.IsEligibleFallen).Select(unit => unit.Id).ToList();
-        if (_state.Phase == Godwoven.BattlePhase.BanishTarget)
+        if (_state.Phase == Yggdrasil.Rules.BattlePhase.BanishTarget)
             return _state.Fallen.Where(_state.CanBanish).Select(unit => unit.Id).ToList();
         return new List<int>();
     }
@@ -479,8 +481,8 @@ public sealed class GodwovenRulesSession
             card.PrintedPower,
             card.Rules.Offense.Name,
             card.Rules.Defense.Name,
-            legal && energy >= card.Cost && _state.CanPlayMode(card.CardId, Godwoven.PlayMode.Offense, 1),
-            legal && energy >= card.Cost && _state.CanPlayMode(card.CardId, Godwoven.PlayMode.Support, 0))).ToList();
+            legal && energy >= card.Cost && _state.CanPlayMode(card.CardId, Yggdrasil.Rules.PlayMode.Offense, 1),
+            legal && energy >= card.Cost && _state.CanPlayMode(card.CardId, Yggdrasil.Rules.PlayMode.Support, 0))).ToList();
     }
 
     List<UnitFace> PictureUnits()
@@ -546,16 +548,16 @@ public sealed class GodwovenRulesSession
 
     string EngineOutcome() => _state.Outcome switch
     {
-        Godwoven.MatchOutcome.Player => "a",
-        Godwoven.MatchOutcome.Opponent => "b",
-        Godwoven.MatchOutcome.Draw => "draw",
+        Yggdrasil.Rules.MatchOutcome.Player => "a",
+        Yggdrasil.Rules.MatchOutcome.Opponent => "b",
+        Yggdrasil.Rules.MatchOutcome.Draw => "draw",
         _ => "ongoing"
     };
 
-    static string? WinnerFrom(Godwoven.MatchOutcome outcome) => outcome switch
+    static string? WinnerFrom(Yggdrasil.Rules.MatchOutcome outcome) => outcome switch
     {
-        Godwoven.MatchOutcome.Player => "a",
-        Godwoven.MatchOutcome.Opponent => "b",
+        Yggdrasil.Rules.MatchOutcome.Player => "a",
+        Yggdrasil.Rules.MatchOutcome.Opponent => "b",
         _ => null
     };
 
@@ -564,7 +566,7 @@ public sealed class GodwovenRulesSession
     static string LaneName(int lane) => lane == 1 ? "offense" : "defense";
 
     public static string Tier(string? classTag) =>
-        Godwoven.CardCategories.ShortLabel(Godwoven.CardCategories.FromClass(classTag)).ToLowerInvariant();
+        Yggdrasil.Rules.CardCategories.ShortLabel(Yggdrasil.Rules.CardCategories.FromClass(classTag)).ToLowerInvariant();
 
     string PhaseName()
     {
@@ -572,13 +574,13 @@ public sealed class GodwovenRulesSession
         if (!_released) return "mulligan";
         return _state.Phase switch
         {
-            Godwoven.BattlePhase.PrimaryTarget or Godwoven.BattlePhase.SecondaryTarget or Godwoven.BattlePhase.SupportTarget or Godwoven.BattlePhase.FloodMarkTargets => "target",
-            Godwoven.BattlePhase.SelfMoveChoice => "move",
-            Godwoven.BattlePhase.ResurrectionTarget => "resurrect",
-            Godwoven.BattlePhase.DeathChoiceTargets => "death",
-            Godwoven.BattlePhase.BanishTarget => "banish",
-            Godwoven.BattlePhase.ForecastChoice => "forecast",
-            Godwoven.BattlePhase.MortalHandChoice => "discard",
+            Yggdrasil.Rules.BattlePhase.PrimaryTarget or Yggdrasil.Rules.BattlePhase.SecondaryTarget or Yggdrasil.Rules.BattlePhase.SupportTarget or Yggdrasil.Rules.BattlePhase.FloodMarkTargets => "target",
+            Yggdrasil.Rules.BattlePhase.SelfMoveChoice => "move",
+            Yggdrasil.Rules.BattlePhase.ResurrectionTarget => "resurrect",
+            Yggdrasil.Rules.BattlePhase.DeathChoiceTargets => "death",
+            Yggdrasil.Rules.BattlePhase.BanishTarget => "banish",
+            Yggdrasil.Rules.BattlePhase.ForecastChoice => "forecast",
+            Yggdrasil.Rules.BattlePhase.MortalHandChoice => "discard",
             _ => "ready"
         };
     }

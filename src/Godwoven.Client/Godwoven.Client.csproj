@@ -4,6 +4,6 @@
     <RootNamespace>Godwoven.Client</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\Godwoven.Protocol\Godwoven.Protocol.csproj" />
+    <ProjectReference Include="..\..\external\yggdrasil\Yggdrasil\Runtime\Protocol\Yggdrasil.Protocol.csproj" />
   </ItemGroup>
 </Project>

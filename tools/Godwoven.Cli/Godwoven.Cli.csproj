@@ -7,6 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\Godwoven.Client\Godwoven.Client.csproj" />
-    <ProjectReference Include="..\..\src\Godwoven.Protocol\Godwoven.Protocol.csproj" />
+    <ProjectReference Include="..\..\external\yggdrasil\Yggdrasil\Runtime\Protocol\Yggdrasil.Protocol.csproj" />
   </ItemGroup>
 </Project>
