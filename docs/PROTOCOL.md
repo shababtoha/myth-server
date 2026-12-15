@@ -238,7 +238,7 @@ Lanes are the two rows the rules engine already uses. Protocol lane `offense` is
 
 `shield` negates the next positive damage instance, then is spent. `fireImmune` is Fire Immunity (Apollo, and any unit that has it). `halvePhysical` is Heracles's Nemean Lion Armor. `halveAllDamage` is Athena's Aegis. `interceptArmed` is Achilles's Over My Dead Body, armed and not yet spent. `hunterMasterId` is set only on an Artemis Hunter (`cardId` `GR20H`, `classTag` `Summon`) and is Artemis's `unitId`. It is omitted on every other unit. Hunters are ordinary units. `classTag` stays `Summon`; `tier` stays `mortal` because the engine category has no summon bucket.
 
-`laneEffects` lists active lane auras. `kind` is `burn` or `lightningImmunity`. `engineLane` is `0` or `1`. A burn's `remaining` is how many round starts are left. A lightning aura's `expiresAfterRound` is the last round it covers, and `remaining` is `0`. `banishedUnitIds` are units Hades or Close the Gates removed from the board and from the fallen list. They are not in `units`, they are not legal resurrection targets, and they do not come back.
+`laneEffects` lists active lane auras. `kind` is `burn`, `lightningImmunity`, `floodPlayer`, or `floodOpponent`. `engineLane` is `0` or `1`. A burn's `remaining` is how many round starts are left. A lightning aura's `expiresAfterRound` is the last round it covers, and `remaining` is `0`. A flood damages only the row of the seat that does not control it, on `engineLane`. `remaining` is how many round starts are left. `floodPlayer` means that row belongs to the seat reading this view. `floodOpponent` means it belongs to the other seat. The same flood is `floodOpponent` for the controller and `floodPlayer` for the victim. Seat `a` is the engine player and seat `b` is the engine opponent, so a flood controlled by seat `a` lands on seat `b`. `banishedUnitIds` are units Hades or Close the Gates removed from the board and from the fallen list. They are not in `units`, they are not legal resurrection targets, and they do not come back.
 
 Act only when `awaitingYou` is true. During mulligan both seats are awaiting. Afterwards exactly one seat is prompted.
 
@@ -394,7 +394,7 @@ CORS allows any origin so a local Unity editor can call the guest endpoint. Put 
 - Guest login, then the WebSocket, then `session.ping` → `session.pong`.
 - Queue and friend-room screens from the messages above.
 - A board driven only by `match.started`, `match.state`, `match.prompt`, and the public events.
-- Shield, Fire Immunity, the two halve auras, an armed intercept, Artemis Hunters (`GR20H` with `hunterMasterId`), a burn on a lane, and lightning immunity on a lane.
+- Shield, Fire Immunity, the two halve auras, an armed intercept, Artemis Hunters (`GR20H` with `hunterMasterId`), a burn on a lane, lightning immunity on a lane, and a flood (`floodPlayer` on your row, `floodOpponent` on the other seat's row).
 - When `phase` is `lane`, the player picks engine lane `0` or `1` with `match.lane`. A banished unit leaves the board and the fallen pile. Demigod has no widget.
 - Commands from the local seat only when `awaitingYou` is true. `match.concede`, `match.leave`, `match.forfeit`, and `match.rematch` are the exceptions above.
 - Show `yourName` and `opponentName` from the seat view. After `match.game_over`, offer rematch until `match.rematch_declined` or `match.rematch_timeout`.

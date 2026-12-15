@@ -525,13 +525,7 @@ public sealed class MatchActor
                 HunterMasterId = unit.HunterMasterId
             }).ToArray(),
             LegalTargets = snap.LegalTargets.ToArray(),
-            LaneEffects = snap.LaneEffects.Select(effect => new LaneEffectView
-            {
-                EngineLane = effect.EngineLane,
-                Kind = effect.Kind,
-                Remaining = effect.Remaining,
-                ExpiresAfterRound = effect.ExpiresAfterRound
-            }).ToArray(),
+            LaneEffects = LaneEffectsFor(snap, seat),
             BanishedUnitIds = snap.BanishedUnitIds.ToArray(),
             CanPass = awaiting && snap.CanPass,
             CanFinish = awaiting && snap.CanFinish,
@@ -543,6 +537,31 @@ public sealed class MatchActor
             Reason = snap.Reason,
             Message = snap.Message
         };
+    }
+
+    static LaneEffectView[] LaneEffectsFor(RulesSnapshot snap, string seat)
+    {
+        var effects = new List<LaneEffectView>();
+        foreach (var effect in snap.LaneEffects)
+        {
+            effects.Add(new LaneEffectView
+            {
+                EngineLane = effect.EngineLane,
+                Kind = effect.Kind,
+                Remaining = effect.Remaining,
+                ExpiresAfterRound = effect.ExpiresAfterRound
+            });
+        }
+        foreach (var flood in snap.Floods)
+        {
+            effects.Add(new LaneEffectView
+            {
+                EngineLane = flood.EngineLane,
+                Kind = flood.VictimSeat == seat ? "floodPlayer" : "floodOpponent",
+                Remaining = flood.Remaining
+            });
+        }
+        return effects.ToArray();
     }
 
     static HandCard[] Cards(IReadOnlyList<CardFace> cards) => cards.Select(card => new HandCard

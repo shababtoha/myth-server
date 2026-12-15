@@ -235,6 +235,44 @@ public class GreekAbilityTests
         Assert.Contains("\"cardId\":\"GR20H\"", json);
     }
 
+    [Fact]
+    public async Task Poseidon_flood_names_the_victims_row_for_each_seat()
+    {
+        await AssertFlood("a");
+        await AssertFlood("b");
+    }
+
+    static async Task AssertFlood(string controller)
+    {
+        var deal = DealSeat("GR16", controller);
+        await using var host = await WireHost.Open(deal.Seed);
+        var player = controller == "a" ? "p1" : "p2";
+        var other = controller == "a" ? "b" : "a";
+        var snap = await host.Mulligan();
+        snap = await host.ReachReady(player, snap);
+        var play = await host.Actor.CommandAsync(player, Msg.MatchPlay,
+            ProtocolJson.Element(new PlayPayload { CardId = "GR16", Lane = "offense", Index = 0 }), CancellationToken.None);
+        Assert.True(play.Ok, play.ErrorCode + " " + play.ErrorMessage);
+        var flood = Assert.Single(play.Snapshot.Floods);
+        Assert.Equal(other, flood.VictimSeat);
+        Assert.Equal(1, flood.EngineLane);
+        var spent = play.Facts.OfType<RoundAdvanced>().Any() ? 1 : 2;
+        Assert.Equal(spent, flood.Remaining);
+
+        var controllerView = host.Latest(controller, Msg.MatchState).ReadPayload<MatchView>();
+        var victimView = host.Latest(other, Msg.MatchState).ReadPayload<MatchView>();
+        var own = Assert.Single(controllerView!.LaneEffects!, effect => effect.Kind is "floodPlayer" or "floodOpponent");
+        var theirs = Assert.Single(victimView!.LaneEffects!, effect => effect.Kind is "floodPlayer" or "floodOpponent");
+        Assert.Equal("floodOpponent", own.Kind);
+        Assert.Equal("floodPlayer", theirs.Kind);
+        Assert.Equal(flood.EngineLane, own.EngineLane);
+        Assert.Equal(flood.EngineLane, theirs.EngineLane);
+        Assert.Equal(flood.Remaining, own.Remaining);
+        Assert.Equal(flood.Remaining, theirs.Remaining);
+        Assert.DoesNotContain(controllerView.LaneEffects!, effect => effect.Kind == "flood");
+        Assert.DoesNotContain(victimView.LaneEffects!, effect => effect.Kind == "flood");
+    }
+
     static UnitFace PlayBody(string cardId, string lane)
     {
         var deal = Deal(cardId);
@@ -247,6 +285,23 @@ public class GreekAbilityTests
     sealed record DealResult(int Seed, GodwovenRulesSession Session, string Seat, RulesSnapshot Snap, string OtherCard);
 
     static DealResult Deal(string cardId) => Search(cardId, null, sameSeat: true);
+
+    static DealResult DealSeat(string cardId, string seat)
+    {
+        for (var seed = 1; seed < 8000; seed++)
+        {
+            var session = GodwovenRulesSession.Open(seed, 6);
+            var opener = session.OpeningSeat;
+            var other = opener == "a" ? "b" : "a";
+            var first = session.Mulligan(opener, Array.Empty<string>());
+            var second = session.Mulligan(other, Array.Empty<string>());
+            if (!first.Ok || !second.Ok) continue;
+            var hand = Hand(second.Snapshot, seat);
+            if (hand.Any(card => card.CardId == cardId && card.Energy <= 5))
+                return new DealResult(seed, session, seat, second.Snapshot, "");
+        }
+        throw new InvalidOperationException("No opening hand matched " + cardId + " for seat " + seat);
+    }
 
     static DealResult DealPair(string cardId, Func<CardFace, bool> companion) =>
         Search(cardId, companion, sameSeat: true);

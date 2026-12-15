@@ -40,6 +40,12 @@ public sealed record UnitFace(
 
 public sealed record LaneFace(int EngineLane, string Kind, int Remaining, int ExpiresAfterRound);
 
+/// <summary>
+/// A flood hits the row of the seat that does not control it.
+/// <see cref="VictimSeat"/> is that seat: engine player is <c>a</c>, engine opponent is <c>b</c>.
+/// </summary>
+public sealed record FloodFace(int EngineLane, string VictimSeat, int Remaining);
+
 public sealed class RulesSnapshot
 {
     public bool Opening { get; init; }
@@ -63,6 +69,7 @@ public sealed class RulesSnapshot
     public IReadOnlyList<UnitFace> Units { get; init; } = Array.Empty<UnitFace>();
     public IReadOnlyList<int> LegalTargets { get; init; } = Array.Empty<int>();
     public IReadOnlyList<LaneFace> LaneEffects { get; init; } = Array.Empty<LaneFace>();
+    public IReadOnlyList<FloodFace> Floods { get; init; } = Array.Empty<FloodFace>();
     public IReadOnlyList<int> BanishedUnitIds { get; init; } = Array.Empty<int>();
     public bool CanPass { get; init; }
     public bool CanFinish { get; init; }
@@ -190,6 +197,7 @@ public sealed class GodwovenRulesSession
             Units = units,
             LegalTargets = LegalTargets(),
             LaneEffects = PictureLanes(),
+            Floods = PictureFloods(),
             BanishedUnitIds = _state.Banished.Select(unit => unit.Id).ToList(),
             CanPass = prompt != null && ready && !_state.PracticeEnded && !_forfeit,
             CanFinish = _state.CanFinishAbility,
@@ -596,6 +604,18 @@ public sealed class GodwovenRulesSession
         foreach (var aura in _state.LaneAuras)
             effects.Add(new LaneFace(aura.Lane, "lightningImmunity", 0, aura.ExpiresAfterRound));
         return effects;
+    }
+
+    List<FloodFace> PictureFloods()
+    {
+        var floods = new List<FloodFace>();
+        foreach (var flood in _state.Floods)
+        {
+            // ControllerIsPlayer is the engine player (seat a). The damaged row is the other seat.
+            var victim = flood.ControllerIsPlayer ? "b" : "a";
+            floods.Add(new FloodFace(flood.Lane, victim, flood.TicksLeft));
+        }
+        return floods;
     }
 
     void PublishGreek(List<RulesFact> facts, string seat)
