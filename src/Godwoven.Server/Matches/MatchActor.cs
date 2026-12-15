@@ -221,6 +221,7 @@ public sealed class MatchActor
         Msg.MatchMove => _rules.Move(seat, Body<MovePayload>(payload)?.Retreat ?? false),
         Msg.MatchResurrect => Resurrect(seat, Body<ResurrectPayload>(payload)),
         Msg.MatchForecast => Forecast(seat, Body<ForecastPayload>(payload)),
+        Msg.MatchLane => _rules.Lane(seat, Body<LanePayload>(payload)?.EngineLane ?? -1),
         Msg.MatchDiscard => _rules.Discard(seat, Body<DiscardPayload>(payload)?.Index ?? 0),
         Msg.MatchSkip => _rules.Skip(seat),
         Msg.MatchPass => _rules.Pass(seat),
@@ -444,6 +445,8 @@ public sealed class MatchActor
             OpponentHandCount = view.OpponentHandCount,
             Units = view.Units,
             LegalTargets = view.LegalTargets,
+            LaneEffects = view.LaneEffects,
+            BanishedUnitIds = view.BanishedUnitIds,
             CanPass = view.CanPass,
             CanFinish = view.CanFinish,
             CanSkip = view.CanSkip,
@@ -513,9 +516,17 @@ public sealed class MatchActor
                 ClassTag = unit.ClassTag,
                 Tier = unit.Tier,
                 Ward = unit.Ward,
-                Armor = unit.Armor
+                Armor = unit.Armor,
+                Shield = unit.Shield,
+                FireImmune = unit.FireImmune,
+                HalvePhysical = unit.HalvePhysical,
+                HalveAllDamage = unit.HalveAllDamage,
+                InterceptArmed = unit.InterceptArmed,
+                HunterMasterId = unit.HunterMasterId
             }).ToArray(),
             LegalTargets = snap.LegalTargets.ToArray(),
+            LaneEffects = LaneEffectsFor(snap, seat),
+            BanishedUnitIds = snap.BanishedUnitIds.ToArray(),
             CanPass = awaiting && snap.CanPass,
             CanFinish = awaiting && snap.CanFinish,
             CanSkip = awaiting && snap.CanSkip,
@@ -526,6 +537,31 @@ public sealed class MatchActor
             Reason = snap.Reason,
             Message = snap.Message
         };
+    }
+
+    static LaneEffectView[] LaneEffectsFor(RulesSnapshot snap, string seat)
+    {
+        var effects = new List<LaneEffectView>();
+        foreach (var effect in snap.LaneEffects)
+        {
+            effects.Add(new LaneEffectView
+            {
+                EngineLane = effect.EngineLane,
+                Kind = effect.Kind,
+                Remaining = effect.Remaining,
+                ExpiresAfterRound = effect.ExpiresAfterRound
+            });
+        }
+        foreach (var flood in snap.Floods)
+        {
+            effects.Add(new LaneEffectView
+            {
+                EngineLane = flood.EngineLane,
+                Kind = flood.VictimSeat == seat ? "floodPlayer" : "floodOpponent",
+                Remaining = flood.Remaining
+            });
+        }
+        return effects.ToArray();
     }
 
     static HandCard[] Cards(IReadOnlyList<CardFace> cards) => cards.Select(card => new HandCard

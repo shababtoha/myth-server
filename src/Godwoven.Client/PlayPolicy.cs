@@ -30,6 +30,8 @@ public static class PlayPolicy
                 return Envelope.Command(Msg.MatchForecast, new ForecastPayload { Index = 0, Bottom = false });
             case "discard":
                 return Envelope.Command(Msg.MatchDiscard, new DiscardPayload { Index = 0 });
+            case "lane":
+                return Envelope.Command(Msg.MatchLane, new LanePayload { EngineLane = 0 });
             case "resurrect":
                 var revived = FirstTarget(view);
                 if (revived != 0)
