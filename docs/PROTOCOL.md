@@ -50,7 +50,7 @@ Rules:
 | `UNSUPPORTED_VERSION` | `v` is not 1. |
 | `UNAUTHORIZED` | Missing or invalid token, or a command arrived before hello. |
 | `RATE_LIMITED` | The connection exceeded its token bucket. |
-| `PAYLOAD_INVALID` | A field is the wrong shape. `lane` must be `offense` or `defense`. |
+| `PAYLOAD_INVALID` | A field is the wrong shape. `lane` must be `offense` or `defense`. `match.lane` `engineLane` must be `0` or `1`. |
 | `NOT_YOUR_TURN` | Another seat is being prompted. |
 | `ILLEGAL_ACTION` | The rules engine rejected the intent. `message` is safe to show. |
 | `WRONG_PHASE` | The command does not match the prompt (mulligan still open, ability unresolved, match over). |
@@ -209,10 +209,17 @@ Lanes are the two rows the rules engine already uses. Protocol lane `offense` is
       "classTag": "Human",
       "tier": "mortal",
       "ward": false,
-      "armor": 0
+      "armor": 0,
+      "shield": false,
+      "fireImmune": false,
+      "halvePhysical": false,
+      "halveAllDamage": false,
+      "interceptArmed": false
     }
   ],
   "legalTargets": [],
+  "laneEffects": [],
+  "banishedUnitIds": [],
   "canPass": true,
   "canFinish": false,
   "canSkip": false,
@@ -225,7 +232,13 @@ Lanes are the two rows the rules engine already uses. Protocol lane `offense` is
 
 `tier` is `mortal`, `hero`, or `god`, from the engine's `CardCategory`. `classTag` stays the engine string (`Human`, `Hero`, `God`). `offenseLegal` / `defenseLegal` are true only when it is your prompt, the phase can accept a card, you can pay the energy, and the engine accepts that mode on that lane.
 
-`phase` is one of `mulligan`, `ready`, `target`, `move`, `resurrect`, `death`, `banish`, `forecast`, `discard`, `gameover`.
+`phase` is one of `mulligan`, `ready`, `target`, `move`, `resurrect`, `death`, `banish`, `forecast`, `discard`, `lane`, `gameover`.
+
+`lane` means the engine is in `BattlePhase.LaneChoice`. Zeus's defense (Stormguard) and Apollo's offense (Power of the Sun) both stop here. Send `match.lane`. Both engine lanes are legal: `0` is defense, `1` is offense. The choice covers the whole lane, both seats.
+
+`shield` negates the next positive damage instance, then is spent. `fireImmune` is Fire Immunity (Apollo, and any unit that has it). `halvePhysical` is Heracles's Nemean Lion Armor. `halveAllDamage` is Athena's Aegis. `interceptArmed` is Achilles's Over My Dead Body, armed and not yet spent. `hunterMasterId` is set only on an Artemis Hunter (`cardId` `GR20H`, `classTag` `Summon`) and is Artemis's `unitId`. It is omitted on every other unit. Hunters are ordinary units. `classTag` stays `Summon`; `tier` stays `mortal` because the engine category has no summon bucket.
+
+`laneEffects` lists active lane auras. `kind` is `burn` or `lightningImmunity`. `engineLane` is `0` or `1`. A burn's `remaining` is how many round starts are left. A lightning aura's `expiresAfterRound` is the last round it covers, and `remaining` is `0`. `banishedUnitIds` are units Hades or Close the Gates removed from the board and from the fallen list. They are not in `units`, they are not legal resurrection targets, and they do not come back.
 
 Act only when `awaitingYou` is true. During mulligan both seats are awaiting. Afterwards exactly one seat is prompted.
 
@@ -248,6 +261,7 @@ Send these only while `awaitingYou` is true, unless noted.
 | `match.move` | `{ "retreat": false }` | Answer a self-move prompt. `false` stays. |
 | `match.resurrect` | `{ "unitId", "lane", "index" }` | Answer a resurrection prompt. |
 | `match.forecast` | `{ "index": 0, "bottom": false }` | Put forecast choice `index` on the top, or the bottom when `bottom` is true. |
+| `match.lane` | `{ "engineLane": 0 }` | Answer a lane-choice prompt. `engineLane` is `0` or `1`. |
 | `match.discard` | `{ "index": 0 }` | Discard that index from the mortal-hand prompt. |
 | `match.skip` | `{}` | Skip a death-choice prompt. |
 | `match.pass` | `{}` | Spend the round's card without playing. Legal in `ready`. |
@@ -301,7 +315,7 @@ Public events, in the order the engine produced them:
 | `match.opponent_disconnected` | `{ "seat", "name", "graceSeconds" }` |
 | `match.opponent_reconnected` | `{ "seat", "name" }` |
 
-`match.card_played.mode` is the lane that was played (`offense` or `defense`). `match.card_played.name` is the card. `playerName` on that event, and `name` on the other seat events, is the guest display name. `match.ability_triggered.ability` is the engine ability name (`Strike`, `Escort`, `Guard`, `Summon`, `Boost`, `Forecast`, …). `match.game_over.reason` is `rounds`, `forfeit`, `concede`, `leave`, `disconnect`, or `timeout`. `winnerSeat` and `winnerName` are null on a draw. `outcome` is `a`, `b`, or `draw`. `nameA` and `nameB` are the two guest names.
+`match.card_played.mode` is the lane that was played (`offense` or `defense`). `match.card_played.name` is the card. `playerName` on that event, and `name` on the other seat events, is the guest display name. `match.ability_triggered.ability` is the engine ability name (`Strike`, `Escort`, `Guard`, `Summon`, `Boost`, `Forecast`, …). Greek notices use the same event. `ability` is the notice kind: `Duel`, `Burn`, `HunterSpawn`, `HunterStrike`, `Banish`, `LaneLightning`, `ShieldRemoved`, `Intercept`, `Destroy`, `DispelPositive`, `DispelNegative`, `ArtemisLane`, or `PowerReduced`. `detail` is `source=<unitId> target=<unitId> lane=<engineLane> amount=<n> detail=<text>`, omitting any piece the notice did not set. `cardId` is the source unit's card when that unit can still be found. Burn ticks and hunter hits are also `match.combat_resolved` events: `damage` is the amount that got through, and `remainingPower` is the target's power after the hit. `match.game_over.reason` is `rounds`, `forfeit`, `concede`, `leave`, `disconnect`, or `timeout`. `winnerSeat` and `winnerName` are null on a draw. `outcome` is `a`, `b`, or `draw`. `nameA` and `nameB` are the two guest names.
 
 Every seat view (`match.started`, `match.state`, `match.prompt`, and the resume snapshot) includes `yourName` and `opponentName`. `match.started.seats.a.name` and `seats.b.name` are the same strings.
 
@@ -380,6 +394,8 @@ CORS allows any origin so a local Unity editor can call the guest endpoint. Put 
 - Guest login, then the WebSocket, then `session.ping` → `session.pong`.
 - Queue and friend-room screens from the messages above.
 - A board driven only by `match.started`, `match.state`, `match.prompt`, and the public events.
+- Shield, Fire Immunity, the two halve auras, an armed intercept, Artemis Hunters (`GR20H` with `hunterMasterId`), a burn on a lane, and lightning immunity on a lane.
+- When `phase` is `lane`, the player picks engine lane `0` or `1` with `match.lane`. A banished unit leaves the board and the fallen pile. Demigod has no widget.
 - Commands from the local seat only when `awaitingYou` is true. `match.concede`, `match.leave`, `match.forfeit`, and `match.rematch` are the exceptions above.
 - Show `yourName` and `opponentName` from the seat view. After `match.game_over`, offer rematch until `match.rematch_declined` or `match.rematch_timeout`.
 - Reconnect: store the last applied `seq`, open a new socket with the same token, `session.resume` with that `afterSeq`, and dedupe.

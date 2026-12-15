@@ -30,7 +30,15 @@ public sealed record UnitFace(
     string ClassTag,
     string Tier,
     bool Ward,
-    int Armor);
+    int Armor,
+    bool Shield,
+    bool FireImmune,
+    bool HalvePhysical,
+    bool HalveAllDamage,
+    bool InterceptArmed,
+    int? HunterMasterId);
+
+public sealed record LaneFace(int EngineLane, string Kind, int Remaining, int ExpiresAfterRound);
 
 public sealed class RulesSnapshot
 {
@@ -54,6 +62,8 @@ public sealed class RulesSnapshot
     public IReadOnlyList<CardFace> HandB { get; init; } = Array.Empty<CardFace>();
     public IReadOnlyList<UnitFace> Units { get; init; } = Array.Empty<UnitFace>();
     public IReadOnlyList<int> LegalTargets { get; init; } = Array.Empty<int>();
+    public IReadOnlyList<LaneFace> LaneEffects { get; init; } = Array.Empty<LaneFace>();
+    public IReadOnlyList<int> BanishedUnitIds { get; init; } = Array.Empty<int>();
     public bool CanPass { get; init; }
     public bool CanFinish { get; init; }
     public bool CanSkip { get; init; }
@@ -90,8 +100,17 @@ public sealed class RulesStep
 /// </summary>
 public sealed class GodwovenRulesSession
 {
+    static readonly HashSet<string> NoticeKinds = new(StringComparer.Ordinal)
+    {
+        "Duel", "Burn", "HunterSpawn", "HunterStrike", "Banish", "LaneLightning",
+        "ShieldRemoved", "Intercept", "Destroy", "DispelPositive", "DispelNegative",
+        "ArtemisLane", "PowerReduced"
+    };
+
     readonly Yggdrasil.Rules.BoardState _state;
     readonly Random _random;
+    int _noticeCursor;
+    int _burnCursor;
     bool _mulliganA;
     bool _mulliganB;
     bool _released;
@@ -170,6 +189,8 @@ public sealed class GodwovenRulesSession
             HandB = Hand(false, prompt, ready),
             Units = units,
             LegalTargets = LegalTargets(),
+            LaneEffects = PictureLanes(),
+            BanishedUnitIds = _state.Banished.Select(unit => unit.Id).ToList(),
             CanPass = prompt != null && ready && !_state.PracticeEnded && !_forfeit,
             CanFinish = _state.CanFinishAbility,
             CanSkip = _state.Phase == Yggdrasil.Rules.BattlePhase.DeathChoiceTargets,
@@ -246,6 +267,7 @@ public sealed class GodwovenRulesSession
         else if (phase == Yggdrasil.Rules.BattlePhase.DeathChoiceTargets) ok = _state.ChooseDeathTarget(unitId);
         else if (phase == Yggdrasil.Rules.BattlePhase.FloodMarkTargets) ok = _state.ChooseFloodMark(unitId);
         else if (phase == Yggdrasil.Rules.BattlePhase.BanishTarget) ok = _state.Banish(unitId);
+        else if (phase == Yggdrasil.Rules.BattlePhase.LaneChoice) return Fail(Err.Phase, "Choose a lane.");
         else return Fail(Err.Phase, "Nothing is waiting for a target.");
         if (!ok) return Fail(Err.Illegal, string.IsNullOrWhiteSpace(_state.Message) ? "That target is not legal." : _state.Message);
         Diff(before, facts, seat, null, struck, damage, defeated);
@@ -262,6 +284,19 @@ public sealed class GodwovenRulesSession
         var facts = new List<RulesFact>();
         Diff(before, facts, seat, null, null, 0, false);
         Bound(seat, "finished", facts, turnComplete: !Prompting());
+        return Ok(facts);
+    }
+
+    public RulesStep Lane(string seat, int engineLane)
+    {
+        if (!ReadyFor(seat, out var error)) return error;
+        if (_state.Phase != Yggdrasil.Rules.BattlePhase.LaneChoice) return Fail(Err.Phase, "No lane choice is offered.");
+        if (engineLane != 0 && engineLane != 1) return Fail(Err.Payload, "Engine lane must be 0 or 1.");
+        var before = Picture();
+        if (!_state.ChooseLane(engineLane)) return Fail(Err.Illegal, "That lane is not legal.");
+        var facts = new List<RulesFact>();
+        Diff(before, facts, seat, null, null, 0, false);
+        Bound(seat, "lane", facts, turnComplete: !Prompting());
         return Ok(facts);
     }
 
@@ -364,6 +399,7 @@ public sealed class GodwovenRulesSession
         if (phase == Yggdrasil.Rules.BattlePhase.DeathChoiceTargets) return Skip(seat);
         if (phase == Yggdrasil.Rules.BattlePhase.ForecastChoice) return Forecast(seat, 0, false);
         if (phase == Yggdrasil.Rules.BattlePhase.MortalHandChoice) return Discard(seat, 0);
+        if (phase == Yggdrasil.Rules.BattlePhase.LaneChoice) return Lane(seat, 0);
         if (phase == Yggdrasil.Rules.BattlePhase.ResurrectionTarget)
         {
             var fallen = LegalTargets().FirstOrDefault();
@@ -400,11 +436,13 @@ public sealed class GodwovenRulesSession
 
     void Bound(string seat, string reason, List<RulesFact> facts, bool turnComplete)
     {
+        PublishGreek(facts, seat);
         if (_state.PracticeEnded && facts.All(fact => fact is not GameOverFact))
             facts.Add(GameOverFromEngine());
         if (!turnComplete || _state.PracticeEnded || _forfeit) return;
         facts.Add(new TurnEnded(seat, reason));
         CloseRounds(facts);
+        PublishGreek(facts, seat);
         if (_state.PracticeEnded)
         {
             if (facts.All(fact => fact is not GameOverFact)) facts.Add(GameOverFromEngine());
@@ -451,6 +489,7 @@ public sealed class GodwovenRulesSession
         or Yggdrasil.Rules.BattlePhase.BanishTarget
         or Yggdrasil.Rules.BattlePhase.ForecastChoice
         or Yggdrasil.Rules.BattlePhase.MortalHandChoice
+        or Yggdrasil.Rules.BattlePhase.LaneChoice
         or Yggdrasil.Rules.BattlePhase.PlaceZeus;
 
     List<int> LegalTargets()
@@ -496,7 +535,8 @@ public sealed class GodwovenRulesSession
             return new UnitFace(
                 unit.Id, unit.CardId, unit.Name, unit.IsPlayer ? "a" : "b", LaneName(unit.Lane), unit.Slot,
                 Math.Max(0, order), unit.Power, unit.MaximumPower, unit.ClassTag, Tier(unit.ClassTag),
-                unit.Ward, unit.Armor);
+                unit.Ward, unit.Armor, unit.Shield, unit.FireImmune, unit.HalvePhysicalDamage,
+                unit.HalveAllDamage, unit.InterceptArmed, unit.HunterMasterId > 0 ? unit.HunterMasterId : null);
         }).ToList();
     }
 
@@ -528,15 +568,100 @@ public sealed class GodwovenRulesSession
             if (prior.Lane != unit.Lane || prior.Slot != unit.Slot)
                 facts.Add(new UnitMoved(unit.Id, unit.CardId, LaneName(prior.Lane), prior.Slot, LaneName(unit.Lane), unit.Slot));
             if (unit.Power < prior.Power && struck != unit.Id)
-                facts.Add(new CombatResolved(unit.Id, unit.CardId, prior.Power - unit.Power, false, unit.Power));
+            {
+                var other = prior.Power - unit.Power - PendingHunterDamage(unit.Id);
+                if (other > 0)
+                    facts.Add(new CombatResolved(unit.Id, unit.CardId, other, false, unit.Power));
+            }
             if (unit.Power > prior.Power)
                 facts.Add(new AbilityTriggered(seat, unit.CardId, "Boost", unit.CardId + " gained power."));
         }
         foreach (var unit in before)
         {
             if (after.Exists(item => item.Id == unit.Id) || struck == unit.Id) continue;
-            facts.Add(new CombatResolved(unit.Id, unit.CardId, unit.Power, true, 0));
+            var hunters = PendingHunterDamage(unit.Id);
+            var other = unit.Power - hunters;
+            if (hunters == 0)
+                facts.Add(new CombatResolved(unit.Id, unit.CardId, unit.Power, true, 0));
+            else if (other > 0)
+                facts.Add(new CombatResolved(unit.Id, unit.CardId, other, false, 0));
         }
+    }
+
+    List<LaneFace> PictureLanes()
+    {
+        var effects = new List<LaneFace>();
+        foreach (var burn in _state.Burns)
+            effects.Add(new LaneFace(burn.Lane, "burn", burn.TicksLeft, 0));
+        foreach (var aura in _state.LaneAuras)
+            effects.Add(new LaneFace(aura.Lane, "lightningImmunity", 0, aura.ExpiresAfterRound));
+        return effects;
+    }
+
+    void PublishGreek(List<RulesFact> facts, string seat)
+    {
+        var hunters = new List<Yggdrasil.Rules.RulesNotice>();
+        while (_noticeCursor < _state.Notices.Count)
+        {
+            var notice = _state.Notices[_noticeCursor++];
+            if (notice.Kind == null || !NoticeKinds.Contains(notice.Kind)) continue;
+            var source = FindUnit(notice.SourceId);
+            var owner = source != null ? (source.IsPlayer ? "a" : "b") : seat;
+            facts.Add(new AbilityTriggered(owner, source?.CardId ?? "", notice.Kind, NoticeDetail(notice)));
+            if (notice.Kind == "HunterStrike") hunters.Add(notice);
+        }
+        for (var i = 0; i < hunters.Count; i++)
+        {
+            var notice = hunters[i];
+            var target = FindUnit(notice.TargetId);
+            var last = true;
+            for (var j = i + 1; j < hunters.Count; j++)
+                if (hunters[j].TargetId == notice.TargetId) { last = false; break; }
+            var living = target != null && _state.Units.Contains(target) && target.Power > 0;
+            facts.Add(new CombatResolved(
+                notice.TargetId, target?.CardId ?? "", notice.Amount, last && !living && notice.Amount > 0, living ? target!.Power : 0));
+        }
+        while (_burnCursor < _state.BurnTicks.Count)
+        {
+            var tick = _state.BurnTicks[_burnCursor++];
+            foreach (var hit in tick.Hits)
+            {
+                var target = FindUnit(hit.UnitId);
+                var living = target != null && _state.Units.Contains(target) && target.Power > 0;
+                facts.Add(new CombatResolved(hit.UnitId, target?.CardId ?? "", hit.Damage, !living && hit.Damage > 0, living ? target!.Power : 0));
+            }
+        }
+    }
+
+    int PendingHunterDamage(int unitId)
+    {
+        var total = 0;
+        for (var i = _noticeCursor; i < _state.Notices.Count; i++)
+        {
+            var notice = _state.Notices[i];
+            if (notice.Kind == "HunterStrike" && notice.TargetId == unitId) total += notice.Amount;
+        }
+        return total;
+    }
+
+    Yggdrasil.Rules.UnitState? FindUnit(int id)
+    {
+        if (id < 0) return null;
+        return _state.Units.Find(unit => unit.Id == id)
+            ?? _state.Fallen.Find(unit => unit.Id == id)
+            ?? _state.Banished.Find(unit => unit.Id == id);
+    }
+
+    static string NoticeDetail(Yggdrasil.Rules.RulesNotice notice)
+    {
+        var parts = new List<string>();
+        if (notice.SourceId >= 0) parts.Add("source=" + notice.SourceId);
+        if (notice.TargetId >= 0) parts.Add("target=" + notice.TargetId);
+        if (notice.Lane >= 0) parts.Add("lane=" + notice.Lane);
+        if (notice.Amount != 0 || notice.Kind is "Burn" or "HunterStrike" or "LaneLightning" or "PowerReduced")
+            parts.Add("amount=" + notice.Amount);
+        if (!string.IsNullOrEmpty(notice.Detail)) parts.Add("detail=" + notice.Detail);
+        return parts.Count == 0 ? notice.Kind ?? "" : string.Join(" ", parts);
     }
 
     RulesStep Ok(List<RulesFact> facts) => new() { Ok = true, Facts = facts, Snapshot = Snapshot() };
@@ -581,6 +706,7 @@ public sealed class GodwovenRulesSession
             Yggdrasil.Rules.BattlePhase.BanishTarget => "banish",
             Yggdrasil.Rules.BattlePhase.ForecastChoice => "forecast",
             Yggdrasil.Rules.BattlePhase.MortalHandChoice => "discard",
+            Yggdrasil.Rules.BattlePhase.LaneChoice => "lane",
             _ => "ready"
         };
     }

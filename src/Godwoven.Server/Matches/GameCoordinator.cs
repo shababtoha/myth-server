@@ -132,7 +132,7 @@ public sealed class GameCoordinator : IGameCoordinator
                 Msg.MatchRematch => await RematchAsync(player, id, ct),
                 Msg.MatchLeave or Msg.MatchConcede => await LeaveOrConcedeAsync(player, type, id, payload, ct),
                 Msg.MatchMulligan or Msg.MatchPlay or Msg.MatchTarget or Msg.MatchFinish or Msg.MatchMove
-                    or Msg.MatchResurrect or Msg.MatchForecast or Msg.MatchDiscard or Msg.MatchSkip
+                    or Msg.MatchResurrect or Msg.MatchForecast or Msg.MatchLane or Msg.MatchDiscard or Msg.MatchSkip
                     or Msg.MatchPass or Msg.MatchForfeit => await MatchCommandAsync(player.Id, type, id, payload, ct),
                 _ => Envelope.Error(id, Err.UnknownType, "Unknown message type " + type + ".")
             };

@@ -40,7 +40,7 @@ public class MatchFlowTests
         Assert.Equal(Err.NotYourTurn, denied.ErrorCode);
 
         var step = mulligan;
-        for (var guard = 0; guard < 80 && !step.Snapshot.GameOver; guard++)
+        for (var guard = 0; guard < 200 && !step.Snapshot.GameOver; guard++)
         {
             var seat = step.Snapshot.PromptSeat;
             Assert.False(string.IsNullOrEmpty(seat), step.Snapshot.Phase + " " + step.Snapshot.Message);
@@ -49,6 +49,7 @@ public class MatchFlowTests
             facts.AddRange(step.Facts);
         }
         Assert.True(step.Snapshot.GameOver, report);
+        Assert.Equal("rounds", step.Snapshot.Reason);
         Assert.Contains(facts, fact => fact is CardPlayed);
         Assert.Contains(facts, fact => fact is AbilityTriggered);
         Assert.Contains(facts, fact => fact is CombatResolved);
@@ -81,6 +82,8 @@ public class MatchFlowTests
                 return session.Forecast(seat, 0, false);
             case "discard":
                 return session.Discard(seat, 0);
+            case "lane":
+                return session.Lane(seat, 0);
             case "resurrect":
                 if (snap.LegalTargets.Count > 0) return session.Resurrect(seat, snap.LegalTargets[0], "offense", 0);
                 break;
