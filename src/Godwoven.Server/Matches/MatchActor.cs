@@ -1,100 +1,116 @@
 using System.Text.Json;
 using System.Threading.Channels;
 using Godwoven.Persistence;
-using Godwoven.Server.Rules;
 using Yggdrasil.Protocol;
-using Yggdrasil.Rules;
+using Yggdrasil.Rules.Mythic;
 
 namespace Godwoven.Server.Matches;
 
 public sealed class AttachResult
 {
     public required string Seat { get; init; }
+    public required int SeatIndex { get; init; }
     public required long CurrentSeq { get; init; }
-    public required MatchView Snapshot { get; init; }
+    public required V3MatchInfo Info { get; init; }
+    public required V3StateView State { get; init; }
+    public required V3ClockPayload Clock { get; init; }
     public required IReadOnlyList<Envelope> Events { get; init; }
 }
 
+/// <summary>The outcome of one match command, for the coordinator's result or error envelope.</summary>
+public sealed record MatchReply(bool Ok, string Code = "", string Message = "")
+{
+    public static readonly MatchReply Accepted = new(true);
+    public static MatchReply Fail(string code, string message) => new(false, code, message);
+}
+
+/// <summary>One side of a match: a person, or the random AI.</summary>
+public sealed record MatchSeat(string PlayerId, string Name, string Faction, bool IsAi);
+
 /// <summary>
-/// One match, one loop, one <see cref="GodwovenRulesSession"/>. Sockets and timers only enqueue work.
+/// One v0.3 match (<see cref="MythicMatch"/>), one loop. Sockets and timers only enqueue work, so the
+/// engine is only ever touched from this actor. Seat "a" is engine seat 0 and seat "b" is seat 1.
 /// </summary>
 public sealed class MatchActor
 {
-    readonly record struct Sub(string Seat, ChannelWriter<Envelope> Sink);
+    readonly record struct Sub(int Seat, ChannelWriter<Envelope> Sink);
 
-    abstract class LogItem
+    /// <summary>A sequenced log line. Payloads are rendered at publish time, once per seat.</summary>
+    sealed class LogItem
     {
         public long Seq;
         public required string Type;
+        public required JsonElement[] PerSeat;
     }
 
-    sealed class PublicItem : LogItem
-    {
-        public required JsonElement Payload;
-    }
-
-    sealed class ViewItem : LogItem
-    {
-        public required RulesSnapshot Snapshot;
-        public bool Started;
-    }
+    public const string CatalogId = "mythic-v0.3";
 
     readonly Channel<Func<Task>> _inbox = Channel.CreateUnbounded<Func<Task>>(new UnboundedChannelOptions
     {
         SingleReader = true,
         SingleWriter = false
     });
-    readonly GodwovenRulesSession _rules;
+    readonly MythicMatch _match;
+    readonly MythicSetup _setup;
+    readonly MatchSeat[] _seats;
+    readonly MythicRandomAI? _ai;
     readonly List<LogItem> _log = new();
     readonly Dictionary<string, Sub> _subs = new(StringComparer.Ordinal);
     readonly ILogger _logger;
     readonly IMatchJournal _journal;
-    readonly TimeSpan _turnTimeout;
-    readonly TimeSpan _mulliganTimeout;
+    readonly TimeSpan _playTimeout;
+    readonly TimeSpan _aiDelay;
     readonly TimeSpan _grace;
     readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
     long _seq;
     bool _started;
     bool _finished;
     CancellationTokenSource? _clock;
-    CancellationTokenSource? _graceA;
-    CancellationTokenSource? _graceB;
+    V3ClockPayload _clockView = new();
+    readonly CancellationTokenSource?[] _graceTimers = new CancellationTokenSource?[2];
 
     public MatchActor(
         string id,
         string mode,
-        string playerA,
-        string nameA,
-        string playerB,
-        string nameB,
+        MatchSeat seatA,
+        MatchSeat seatB,
         int seed,
-        int roundLimit,
-        TimeSpan turnTimeout,
-        TimeSpan mulliganTimeout,
+        TimeSpan playTimeout,
+        TimeSpan aiDelay,
         TimeSpan grace,
         ILogger logger,
         IMatchJournal journal)
     {
         Id = id;
         Mode = mode;
-        PlayerA = playerA;
-        NameA = nameA;
-        PlayerB = playerB;
-        NameB = nameB;
-        _turnTimeout = turnTimeout;
-        _mulliganTimeout = mulliganTimeout;
+        _seats = new[] { seatA, seatB };
+        _playTimeout = playTimeout;
+        _aiDelay = aiDelay;
         _grace = grace;
         _logger = logger;
         _journal = journal;
-        _rules = GodwovenRulesSession.Open(seed, roundLimit);
+        _setup = new MythicSetup
+        {
+            Seed = seed,
+            Seats = new[]
+            {
+                MythicDecks.Starter(seatA.Faction, seatA.Name),
+                MythicDecks.Starter(seatB.Faction, seatB.Name)
+            }
+        };
+        var invalid = MythicMatch.Validate(_setup);
+        if (invalid != null) throw new InvalidOperationException("Match setup is invalid: " + invalid);
+        _match = new MythicMatch(_setup);
+        if (seatA.IsAi || seatB.IsAi) _ai = new MythicRandomAI(unchecked(seed * 31 + 7));
     }
 
     public string Id { get; }
     public string Mode { get; }
-    public string PlayerA { get; }
-    public string NameA { get; }
-    public string PlayerB { get; }
-    public string NameB { get; }
+    public string PlayerA => _seats[0].PlayerId;
+    public string NameA => _seats[0].Name;
+    public string PlayerB => _seats[1].PlayerId;
+    public string NameB => _seats[1].Name;
+    public bool VsAi => _seats[0].IsAi || _seats[1].IsAi;
     public bool Finished => _finished;
     public Task Ended => _ended.Task;
     public string Outcome { get; private set; } = "ongoing";
@@ -102,13 +118,15 @@ public sealed class MatchActor
     public string EndReason { get; private set; } = "";
     public int GloryA { get; private set; }
     public int GloryB { get; private set; }
-    public string Catalog => _rules.Catalog;
-    public string FactionA => _rules.FactionA;
-    public string FactionB => _rules.FactionB;
+    public string Catalog => CatalogId;
+    public string FactionA => _seats[0].Faction;
+    public string FactionB => _seats[1].Faction;
     public Action<MatchActor>? OnFinished { get; set; }
 
-    public string SeatOf(string playerId) =>
-        playerId == PlayerA ? "a" : playerId == PlayerB ? "b" : throw new InvalidOperationException("Player is not in this match.");
+    public string SeatOf(string playerId) => V3Wire.SeatName(IndexOf(playerId));
+
+    int IndexOf(string playerId) =>
+        playerId == PlayerA ? 0 : playerId == PlayerB ? 1 : throw new InvalidOperationException("Player is not in this match.");
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -129,54 +147,59 @@ public sealed class MatchActor
         }
     }
 
+    /// <summary>Starts sending this player's events to a socket. After the start, it also sends the current state.</summary>
     public Task SubscribeAsync(string playerId, ChannelWriter<Envelope> sink, CancellationToken ct) =>
         Enqueue(() =>
         {
-            _subs[playerId] = new Sub(SeatOf(playerId), sink);
-            CancelGrace(SeatOf(playerId));
+            var seat = IndexOf(playerId);
+            var wasAway = !_subs.ContainsKey(playerId);
+            _subs[playerId] = new Sub(seat, sink);
+            CancelGrace(seat);
+            if (!_started) return;
+            sink.TryWrite(V3Wire.Event(Msg.V3State, ProtocolJson.Element(MythicProtocol.State(_match, seat)), _seq, Id));
+            sink.TryWrite(V3Wire.Event(V3Msg.Clock, V3Wire.Element(_clockView), null, Id));
+            if (wasAway) AnnounceReconnect(seat);
         }, ct);
 
     public Task<AttachResult> AttachAsync(string playerId, long afterSeq, ChannelWriter<Envelope> sink, CancellationToken ct) =>
         Enqueue(() =>
         {
-            var seat = SeatOf(playerId);
+            var seat = IndexOf(playerId);
             var wasAway = !_subs.ContainsKey(playerId);
             _subs[playerId] = new Sub(seat, sink);
             CancelGrace(seat);
             var events = _log.Where(item => item.Seq > afterSeq).Select(item => Render(item, seat)).ToList();
-            var snap = View(_rules.Snapshot(), seat);
-            if (wasAway && !_finished)
-            {
-                Publish(new PublicItem
-                {
-                    Type = Msg.OpponentReconnected,
-                    Payload = ProtocolJson.Element(new OpponentReconnectedPayload { Seat = seat, Name = NameOf(seat) })
-                });
-            }
-            Nudge(seat, sink);
+            var state = MythicProtocol.State(_match, seat);
+            if (wasAway) AnnounceReconnect(seat);
+            sink.TryWrite(V3Wire.Event(Msg.V3State, ProtocolJson.Element(state), _seq, Id));
             return new AttachResult
             {
-                Seat = seat,
+                Seat = V3Wire.SeatName(seat),
+                SeatIndex = seat,
                 CurrentSeq = _seq,
-                Snapshot = snap,
+                Info = Info(seat),
+                State = state,
+                Clock = _clockView,
                 Events = events
             };
         }, ct);
+
+    void AnnounceReconnect(int seat)
+    {
+        if (_finished) return;
+        PublishPublic(Msg.OpponentReconnected, new OpponentReconnectedPayload { Seat = V3Wire.SeatName(seat), Name = _seats[seat].Name });
+    }
 
     public Task DetachAsync(string playerId, CancellationToken ct) =>
         Enqueue(() =>
         {
             if (!_subs.Remove(playerId) || _finished) return;
-            var seat = SeatOf(playerId);
-            Publish(new PublicItem
+            var seat = IndexOf(playerId);
+            PublishPublic(Msg.OpponentDisconnected, new OpponentDisconnectedPayload
             {
-                Type = Msg.OpponentDisconnected,
-                Payload = ProtocolJson.Element(new OpponentDisconnectedPayload
-                {
-                    Seat = seat,
-                    Name = NameOf(seat),
-                    GraceSeconds = (int)_grace.TotalSeconds
-                })
+                Seat = V3Wire.SeatName(seat),
+                Name = _seats[seat].Name,
+                GraceSeconds = (int)_grace.TotalSeconds
             });
             ArmGrace(seat);
         }, ct);
@@ -185,7 +208,7 @@ public sealed class MatchActor
         Enqueue(() =>
         {
             foreach (var (playerId, sub) in _subs)
-                sub.Sink.TryWrite(perSeat(playerId, sub.Seat));
+                sub.Sink.TryWrite(perSeat(playerId, V3Wire.SeatName(sub.Seat)));
         }, ct);
 
     public Task StartAsync(CancellationToken ct) =>
@@ -193,435 +216,223 @@ public sealed class MatchActor
         {
             if (_started) return;
             _started = true;
-            var snap = _rules.Snapshot();
-            Publish(new ViewItem { Type = Msg.MatchStarted, Snapshot = snap, Started = true });
-            Publish(new ViewItem { Type = Msg.MatchState, Snapshot = snap, Started = false });
-            Publish(new ViewItem { Type = Msg.MatchPrompt, Snapshot = snap, Started = false });
-            Arm(snap);
-            _logger.LogInformation("Match {MatchId} started {PlayerA} vs {PlayerB} mode {Mode} opening {Opening}",
-                Id, PlayerA, PlayerB, Mode, snap.OpeningSeat);
+            Publish(V3Msg.Started, seat => V3Wire.Element(Info(seat)));
+            _journal.Append(new StoredEvent(Id, _seq, V3Msg.Started, OpeningAudit(), DateTimeOffset.UtcNow));
+            Publish(Msg.V3State, seat => ProtocolJson.Element(MythicProtocol.State(_match, seat)));
+            _logger.LogInformation("Match {MatchId} started {PlayerA} ({FactionA}) vs {PlayerB} ({FactionB}) mode {Mode} opener {Opener}",
+                Id, PlayerA, FactionA, PlayerB, FactionB, Mode, _match.Opener);
+            Arm();
         }, ct);
 
-    public Task<RulesStep> CommandAsync(string playerId, string type, JsonElement? payload, CancellationToken ct) =>
+    public Task<MatchReply> CommandAsync(string playerId, string type, JsonElement? payload, CancellationToken ct) =>
         Enqueue(() =>
         {
-            var seat = SeatOf(playerId);
-            if (_finished) return RulesStep.Fail(Err.Phase, "The match is over.", _rules.Snapshot());
-            var step = Dispatch(seat, type, payload);
-            if (step.Ok) Commit(step);
-            return step;
+            var seat = IndexOf(playerId);
+            if (_finished) return MatchReply.Fail(Err.Phase, "The match is over.");
+            switch (type)
+            {
+                case Msg.MatchForfeit:
+                    Finish(1 - seat, "forfeit");
+                    return MatchReply.Accepted;
+                case Msg.MatchConcede:
+                    Finish(1 - seat, "concede");
+                    return MatchReply.Accepted;
+                case Msg.MatchLeave:
+                    Finish(1 - seat, "leave");
+                    return MatchReply.Accepted;
+            }
+            MythicAction? action;
+            switch (type)
+            {
+                case Msg.V3Play:
+                    var play = Body<V3PlayPayload>(payload);
+                    if (play == null) return MatchReply.Fail(Err.Payload, "match.v3.play needs cardInstanceId, lane and stance.");
+                    if (play.Stance is not (null or "Offense" or "Defense"))
+                        return MatchReply.Fail(Err.Payload, "Stance must be Offense or Defense.");
+                    action = MythicProtocol.Play(seat, play);
+                    break;
+                case Msg.V3Choose:
+                    action = MythicProtocol.Choose(seat, Body<V3ChoosePayload>(payload) ?? new V3ChoosePayload());
+                    break;
+                case Msg.V3Pass:
+                    action = MythicProtocol.Pass(seat);
+                    break;
+                default:
+                    return MatchReply.Fail(Err.UnknownType, "This match does not understand " + type + ". Send match.v3.play, match.v3.choose or match.v3.pass.");
+            }
+            if (_match.SeatToAct != seat) return MatchReply.Fail(Err.NotYourTurn, "It is not your turn.");
+            var result = _match.Apply(action);
+            if (!result.Ok) return MatchReply.Fail(Err.Illegal, result.Error ?? "That input is not legal now.");
+            Commit(action, result);
+            return MatchReply.Accepted;
         }, ct);
-
-    RulesStep Dispatch(string seat, string type, JsonElement? payload) => type switch
-    {
-        Msg.MatchMulligan => _rules.Mulligan(seat, Body<MulliganPayload>(payload)?.CardIds ?? Array.Empty<string>()),
-        Msg.MatchPlay => Play(seat, Body<PlayPayload>(payload)),
-        Msg.MatchTarget => _rules.Target(seat, Body<TargetPayload>(payload)?.UnitId ?? 0),
-        Msg.MatchFinish => _rules.Finish(seat),
-        Msg.MatchMove => _rules.Move(seat, Body<MovePayload>(payload)?.Retreat ?? false),
-        Msg.MatchResurrect => Resurrect(seat, Body<ResurrectPayload>(payload)),
-        Msg.MatchForecast => Forecast(seat, Body<ForecastPayload>(payload)),
-        Msg.MatchLane => _rules.Lane(seat, Body<LanePayload>(payload)?.EngineLane ?? -1),
-        Msg.MatchDiscard => _rules.Discard(seat, Body<DiscardPayload>(payload)?.Index ?? 0),
-        Msg.MatchSkip => _rules.Skip(seat),
-        Msg.MatchPass => _rules.Pass(seat),
-        Msg.MatchForfeit => _rules.Forfeit(seat, "forfeit"),
-        Msg.MatchConcede => _rules.Forfeit(seat, "concede"),
-        Msg.MatchLeave => _rules.Forfeit(seat, "leave"),
-        _ => RulesStep.Fail(Err.UnknownType, "This match does not understand " + type + ".", _rules.Snapshot())
-    };
 
     static T? Body<T>(JsonElement? payload) where T : class
     {
         if (payload is not { } element) return null;
         if (element.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return null;
-        return ProtocolJson.Read<T>(element);
+        try { return ProtocolJson.Read<T>(element); }
+        catch (JsonException) { return null; }
     }
 
-    RulesStep Play(string seat, PlayPayload? play) =>
-        _rules.Play(seat, play?.CardId ?? "", play?.Lane ?? "", play?.Index ?? 0);
-
-    RulesStep Resurrect(string seat, ResurrectPayload? play) =>
-        _rules.Resurrect(seat, play?.UnitId ?? 0, play?.Lane ?? "", play?.Index ?? 0);
-
-    RulesStep Forecast(string seat, ForecastPayload? play) =>
-        _rules.Forecast(seat, play?.Index ?? 0, play?.Bottom ?? false);
-
-    void Commit(RulesStep step)
+    /// <summary>Publishes an accepted input to both seats, then ends the match or re-arms the clock.</summary>
+    void Commit(MythicAction action, MythicResult result)
     {
-        foreach (var fact in step.Facts) PublishFact(fact);
-        Publish(new ViewItem { Type = Msg.MatchState, Snapshot = step.Snapshot, Started = false });
-        if (!step.Snapshot.GameOver)
-            Publish(new ViewItem { Type = Msg.MatchPrompt, Snapshot = step.Snapshot, Started = false });
-        if (step.Snapshot.GameOver && !_finished)
+        Publish(Msg.V3Resolved, seat => ProtocolJson.Element(MythicProtocol.Resolved(_match, result, seat)));
+        _journal.Append(new StoredEvent(Id, _seq, Msg.V3Resolved, Audit(action, result), DateTimeOffset.UtcNow));
+        if (_match.Over)
         {
-            _finished = true;
-            Outcome = step.Snapshot.Outcome;
-            WinnerSeat = step.Snapshot.WinnerSeat;
-            EndReason = step.Snapshot.Reason;
-            GloryA = step.Snapshot.GloryA;
-            GloryB = step.Snapshot.GloryB;
-            _clock?.Cancel();
-            _graceA?.Cancel();
-            _graceB?.Cancel();
-            _ended.TrySetResult();
-            _logger.LogInformation("Match {MatchId} over outcome {Outcome} reason {Reason}", Id, step.Snapshot.Outcome, step.Snapshot.Reason);
-            OnFinished?.Invoke(this);
+            Finish(_match.Winner, "rounds");
+            return;
         }
-        Arm(step.Snapshot);
+        Arm();
     }
 
-    void PublishFact(RulesFact fact)
+    void Finish(int winner, string reason)
     {
-        switch (fact)
+        if (_finished) return;
+        _finished = true;
+        Outcome = winner < 0 ? "draw" : V3Wire.SeatName(winner);
+        WinnerSeat = winner < 0 ? null : V3Wire.SeatName(winner);
+        EndReason = reason;
+        GloryA = _match.Seats[0].RoundWins;
+        GloryB = _match.Seats[1].RoundWins;
+        _clock?.Cancel();
+        _clockView = new V3ClockPayload { ActionIndex = _match.Actions.Count };
+        CancelGrace(0);
+        CancelGrace(1);
+        PublishPublic(Msg.GameOver, new GameOverPayload
         {
-            case MulliganResolved m:
-                PublishPublic(Msg.MulliganResolved, new MulliganResolvedPayload { Seat = m.Seat, Name = NameOf(m.Seat), Swapped = m.Swapped });
-                break;
-            case TurnStarted t:
-                PublishPublic(Msg.TurnStarted, new TurnPayload { Seat = t.Seat, Name = NameOf(t.Seat), Round = t.Round });
-                break;
-            case TurnEnded t:
-                PublishPublic(Msg.TurnEnded, new TurnPayload { Seat = t.Seat, Name = NameOf(t.Seat), Reason = t.Reason });
-                break;
-            case CardPlayed c:
-                PublishPublic(Msg.CardPlayed, new CardPlayedPayload
-                {
-                    Seat = c.Seat,
-                    PlayerName = NameOf(c.Seat),
-                    CardId = c.CardId,
-                    Name = c.Name,
-                    Tier = c.Tier,
-                    Lane = c.Lane,
-                    Slot = c.Slot,
-                    UnitId = c.UnitId,
-                    Energy = c.Energy,
-                    Power = c.Power,
-                    Mode = c.Mode
-                });
-                break;
-            case UnitMoved m:
-                PublishPublic(Msg.UnitMoved, new UnitMovedPayload
-                {
-                    UnitId = m.UnitId,
-                    CardId = m.CardId,
-                    FromLane = m.FromLane,
-                    FromSlot = m.FromSlot,
-                    ToLane = m.ToLane,
-                    ToSlot = m.ToSlot
-                });
-                break;
-            case CombatResolved c:
-                PublishPublic(Msg.CombatResolved, new CombatResolvedPayload
-                {
-                    UnitId = c.UnitId,
-                    CardId = c.CardId,
-                    Damage = c.Damage,
-                    Defeated = c.Defeated,
-                    RemainingPower = c.RemainingPower
-                });
-                break;
-            case AbilityTriggered a:
-                PublishPublic(Msg.AbilityTriggered, new AbilityTriggeredPayload
-                {
-                    Seat = a.Seat,
-                    Name = NameOf(a.Seat),
-                    CardId = a.CardId,
-                    Ability = a.Ability,
-                    Detail = a.Detail
-                });
-                break;
-            case RoundAdvanced r:
-                PublishPublic(Msg.RoundAdvanced, new RoundAdvancedPayload
-                {
-                    FromRound = r.FromRound,
-                    ToRound = r.ToRound,
-                    GloryA = r.GloryA,
-                    GloryB = r.GloryB,
-                    MatchEnded = r.MatchEnded
-                });
-                break;
-            case GameOverFact g:
-                PublishPublic(Msg.GameOver, new GameOverPayload
-                {
-                    Outcome = g.Outcome,
-                    WinnerSeat = g.WinnerSeat,
-                    WinnerName = g.WinnerSeat == "a" ? NameA : g.WinnerSeat == "b" ? NameB : null,
-                    Reason = g.Reason,
-                    GloryA = g.GloryA,
-                    GloryB = g.GloryB,
-                    NameA = NameA,
-                    NameB = NameB
-                });
-                break;
-        }
+            Outcome = Outcome,
+            WinnerSeat = WinnerSeat,
+            WinnerName = winner < 0 ? null : _seats[winner].Name,
+            Reason = reason,
+            GloryA = GloryA,
+            GloryB = GloryB,
+            NameA = NameA,
+            NameB = NameB
+        });
+        _ended.TrySetResult();
+        _logger.LogInformation("Match {MatchId} over outcome {Outcome} reason {Reason} after {Actions} inputs", Id, Outcome, reason, _match.Actions.Count);
+        OnFinished?.Invoke(this);
     }
 
-    void PublishPublic<T>(string type, T payload) =>
-        Publish(new PublicItem { Type = type, Payload = ProtocolJson.Element(payload) });
-
-    void Publish(LogItem item)
+    void PublishPublic<T>(string type, T payload)
     {
-        item.Seq = ++_seq;
+        var element = ProtocolJson.Element(payload);
+        Publish(type, _ => element);
+        _journal.Append(new StoredEvent(Id, _seq, type, element.GetRawText(), DateTimeOffset.UtcNow));
+    }
+
+    void Publish(string type, Func<int, JsonElement> render)
+    {
+        var item = new LogItem { Seq = ++_seq, Type = type, PerSeat = new[] { render(0), render(1) } };
         _log.Add(item);
-        if (item is PublicItem pub)
-            _journal.Append(new StoredEvent(Id, item.Seq, pub.Type, pub.Payload.GetRawText(), DateTimeOffset.UtcNow));
-        else if (item is ViewItem { Started: true })
-            _journal.Append(new StoredEvent(Id, item.Seq, Msg.MatchStarted, OpeningAudit(), DateTimeOffset.UtcNow));
         foreach (var (_, sub) in _subs)
             sub.Sink.TryWrite(Render(item, sub.Seat));
     }
 
-    void Nudge(string seat, ChannelWriter<Envelope> sink)
-    {
-        var snap = _rules.Snapshot();
-        if (snap.GameOver) return;
-        var waiting = snap.Phase == "mulligan"
-            ? (seat == "a" ? snap.AwaitingMulliganA : snap.AwaitingMulliganB)
-            : snap.PromptSeat == seat;
-        if (!waiting) return;
-        sink.TryWrite(Render(new ViewItem { Seq = _seq, Type = Msg.MatchPrompt, Snapshot = snap, Started = false }, seat));
-    }
+    Envelope Render(LogItem item, int seat) => V3Wire.Event(item.Type, item.PerSeat[seat].Clone(), item.Seq, Id);
 
-    Envelope Render(LogItem item, string seat)
+    V3MatchInfo Info(int seat) => new()
     {
-        if (item is PublicItem pub)
+        MatchId = Id,
+        Mode = Mode,
+        Catalog = CatalogId,
+        YourSeat = seat,
+        PlaySeconds = (int)_playTimeout.TotalSeconds,
+        Seats = _seats.Select((s, index) => new V3MatchSeat
         {
-            return new Envelope
-            {
-                V = Yggdrasil.Protocol.Protocol.Version,
-                Kind = Kind.Event,
-                Type = item.Type,
-                Seq = item.Seq,
-                MatchId = Id,
-                Payload = pub.Payload.Clone()
-            };
-        }
-        if (item is ViewItem view && view.Started)
-            return Envelope.Event(item.Type, Started(view.Snapshot, seat), item.Seq, Id);
-        if (item is ViewItem state)
-            return Envelope.Event(item.Type, View(state.Snapshot, seat), item.Seq, Id);
-        return Envelope.Event(item.Type, new EmptyPayload(), item.Seq, Id);
-    }
-
-    MatchStartedPayload Started(RulesSnapshot snap, string seat)
-    {
-        var view = View(snap, seat);
-        var checkpoints = new List<int>();
-        foreach (var point in BattleLayout.Checkpoints)
-            if (point <= snap.RoundLimit) checkpoints.Add(point);
-        return new MatchStartedPayload
-        {
-            Catalog = _rules.Catalog,
-            YourFaction = seat == "a" ? _rules.FactionA : _rules.FactionB,
-            OpponentFaction = seat == "a" ? _rules.FactionB : _rules.FactionA,
-            Mode = Mode,
-            SlotsPerLane = 4,
-            Lanes = new[]
-            {
-                new LaneInfo { Id = "defense", EngineLane = 0 },
-                new LaneInfo { Id = "offense", EngineLane = 1 }
-            },
-            Checkpoints = checkpoints.ToArray(),
-            Seats = new Dictionary<string, PlayerRef>
-            {
-                ["a"] = Person(PlayerA, NameA),
-                ["b"] = Person(PlayerB, NameB)
-            },
-            YourSeat = view.YourSeat,
-            Phase = view.Phase,
-            AwaitingYou = view.AwaitingYou,
-            PromptSeat = view.PromptSeat,
-            OpeningSeat = view.OpeningSeat,
-            Round = view.Round,
-            RoundLimit = view.RoundLimit,
-            YourEnergy = view.YourEnergy,
-            OpponentEnergy = view.OpponentEnergy,
-            YourGlory = view.YourGlory,
-            OpponentGlory = view.OpponentGlory,
-            YourName = view.YourName,
-            OpponentName = view.OpponentName,
-            YourHand = view.YourHand,
-            OpponentHandCount = view.OpponentHandCount,
-            Units = view.Units,
-            LegalTargets = view.LegalTargets,
-            LaneEffects = view.LaneEffects,
-            BanishedUnitIds = view.BanishedUnitIds,
-            CanPass = view.CanPass,
-            CanFinish = view.CanFinish,
-            CanSkip = view.CanSkip,
-            ForecastChoices = view.ForecastChoices,
-            GameOver = view.GameOver,
-            Outcome = view.Outcome,
-            WinnerSeat = view.WinnerSeat,
-            Reason = view.Reason,
-            Message = view.Message
-        };
-    }
+            Index = index,
+            Seat = V3Wire.SeatName(index),
+            PlayerId = s.PlayerId,
+            Name = s.Name,
+            Faction = s.Faction,
+            Gods = _setup.Seats[index].Gods.ToArray(),
+            IsAi = s.IsAi
+        }).ToArray()
+    };
 
     string OpeningAudit() =>
         JsonSerializer.Serialize(new
         {
-            catalog = _rules.Catalog,
-            factionA = _rules.FactionA,
-            factionB = _rules.FactionB,
+            catalog = CatalogId,
             mode = Mode,
-            openingSeat = _rules.OpeningSeat,
-            playerA = new { playerId = PlayerA, displayName = NameA, name = NameA },
-            playerB = new { playerId = PlayerB, displayName = NameB, name = NameB }
+            seed = _setup.Seed,
+            opener = _match.Opener,
+            seats = _seats.Select((s, index) => new
+            {
+                index,
+                playerId = s.PlayerId,
+                name = s.Name,
+                faction = s.Faction,
+                isAi = s.IsAi,
+                gods = _setup.Seats[index].Gods,
+                deck = _setup.Seats[index].Deck
+            })
         });
 
-    string NameOf(string seat) => seat == "a" ? NameA : NameB;
-
-    static PlayerRef Person(string playerId, string name) =>
-        new() { PlayerId = playerId, DisplayName = name, Name = name };
-
-    MatchView View(RulesSnapshot snap, string seat)
-    {
-        var youA = seat == "a";
-        var hand = youA ? snap.HandA : snap.HandB;
-        var opponentCount = youA ? snap.HandB.Count : snap.HandA.Count;
-        var awaiting = snap.Phase == "mulligan"
-            ? (youA ? snap.AwaitingMulliganA : snap.AwaitingMulliganB)
-            : snap.PromptSeat == seat;
-        return new MatchView
+    /// <summary>The input and its public events. With the opening audit, the match can be replayed.</summary>
+    static string Audit(MythicAction action, MythicResult result) =>
+        JsonSerializer.Serialize(new
         {
-            YourSeat = seat,
-            Phase = snap.Phase,
-            AwaitingYou = awaiting,
-            PromptSeat = snap.PromptSeat,
-            OpeningSeat = snap.OpeningSeat,
-            Round = snap.Round,
-            RoundLimit = snap.RoundLimit,
-            YourEnergy = youA ? snap.EnergyA : snap.EnergyB,
-            OpponentEnergy = youA ? snap.EnergyB : snap.EnergyA,
-            YourGlory = youA ? snap.GloryA : snap.GloryB,
-            OpponentGlory = youA ? snap.GloryB : snap.GloryA,
-            YourName = youA ? NameA : NameB,
-            OpponentName = youA ? NameB : NameA,
-            YourHand = Cards(hand),
-            OpponentHandCount = opponentCount,
-            Units = snap.Units.Select(unit => new Yggdrasil.Protocol.UnitView
+            action = new
             {
-                UnitId = unit.UnitId,
-                CardId = unit.CardId,
-                Name = unit.Name,
-                Owner = unit.Owner,
-                Yours = unit.Owner == seat,
-                Lane = unit.Lane,
-                Slot = unit.Slot,
-                Order = unit.Order,
-                Power = unit.Power,
-                MaxPower = unit.MaxPower,
-                ClassTag = unit.ClassTag,
-                Tier = unit.Tier,
-                Ward = unit.Ward,
-                Armor = unit.Armor,
-                Shield = unit.Shield,
-                FireImmune = unit.FireImmune,
-                HalvePhysical = unit.HalvePhysical,
-                HalveAllDamage = unit.HalveAllDamage,
-                InterceptArmed = unit.InterceptArmed,
-                HunterMasterId = unit.HunterMasterId
-            }).ToArray(),
-            LegalTargets = snap.LegalTargets.ToArray(),
-            LaneEffects = LaneEffectsFor(snap, seat),
-            BanishedUnitIds = snap.BanishedUnitIds.ToArray(),
-            CanPass = awaiting && snap.CanPass,
-            CanFinish = awaiting && snap.CanFinish,
-            CanSkip = awaiting && snap.CanSkip,
-            ForecastChoices = snap.ForecastChoices,
-            GameOver = snap.GameOver,
-            Outcome = snap.Outcome,
-            WinnerSeat = snap.WinnerSeat,
-            Reason = snap.Reason,
-            Message = snap.Message
-        };
-    }
+                kind = action.Kind.ToString(),
+                seat = action.Seat,
+                cardInstanceId = action.CardInstanceId,
+                lane = action.Lane,
+                stance = action.Stance.ToString(),
+                picks = action.Picks
+            },
+            events = result.Events.Where(e => e.VisibleTo < 0).Select(e => ProtocolJson.Element(MythicProtocol.Event(e))).ToArray()
+        });
 
-    static LaneEffectView[] LaneEffectsFor(RulesSnapshot snap, string seat)
-    {
-        var effects = new List<LaneEffectView>();
-        foreach (var effect in snap.LaneEffects)
-        {
-            effects.Add(new LaneEffectView
-            {
-                EngineLane = effect.EngineLane,
-                Kind = effect.Kind,
-                Remaining = effect.Remaining,
-                ExpiresAfterRound = effect.ExpiresAfterRound
-            });
-        }
-        foreach (var flood in snap.Floods)
-        {
-            effects.Add(new LaneEffectView
-            {
-                EngineLane = flood.EngineLane,
-                Kind = flood.VictimSeat == seat ? "floodPlayer" : "floodOpponent",
-                Remaining = flood.Remaining
-            });
-        }
-        return effects.ToArray();
-    }
-
-    static HandCard[] Cards(IReadOnlyList<CardFace> cards) => cards.Select(card => new HandCard
-    {
-        CardId = card.CardId,
-        Name = card.Name,
-        Faction = card.Faction,
-        ClassTag = card.ClassTag,
-        Tier = card.Tier,
-        Energy = card.Energy,
-        Power = card.Power,
-        Offense = card.Offense,
-        Defense = card.Defense,
-        OffenseLegal = card.OffenseLegal,
-        DefenseLegal = card.DefenseLegal
-    }).ToArray();
-
-    void Arm(RulesSnapshot snap)
+    /// <summary>Starts the play clock for the seat to act, or the AI's think delay.</summary>
+    void Arm()
     {
         _clock?.Cancel();
         _clock = null;
-        if (snap.GameOver || _finished) return;
-        string? seat;
-        TimeSpan delay;
-        if (snap.Phase == "mulligan")
+        if (_finished || _match.Over) return;
+        var seat = _match.SeatToAct;
+        var actionIndex = _match.Actions.Count;
+        var ai = _seats[seat].IsAi && _ai != null;
+        var delay = ai ? _aiDelay : _playTimeout;
+        var clocked = !ai && _playTimeout > TimeSpan.Zero;
+        _clockView = new V3ClockPayload
         {
-            seat = snap.AwaitingMulliganA ? "a" : snap.AwaitingMulliganB ? "b" : null;
-            delay = _mulliganTimeout;
-        }
-        else
-        {
-            seat = snap.PromptSeat;
-            delay = _turnTimeout;
-        }
-        if (seat == null || delay <= TimeSpan.Zero) return;
+            SeatToAct = clocked ? seat : -1,
+            Seconds = clocked ? (int)_playTimeout.TotalSeconds : 0,
+            Deadline = clocked ? DateTimeOffset.UtcNow.Add(_playTimeout).ToString("O") : null,
+            ActionIndex = actionIndex
+        };
+        var clockElement = V3Wire.Element(_clockView);
+        foreach (var (_, sub) in _subs)
+            sub.Sink.TryWrite(V3Wire.Event(V3Msg.Clock, clockElement, null, Id));
+        if (!ai && !clocked) return;
         var cts = new CancellationTokenSource();
         _clock = cts;
         var token = cts.Token;
-        var captured = seat;
-        var mulligan = snap.Phase == "mulligan";
         _ = Task.Run(async () =>
         {
-            try { await Task.Delay(delay, token); }
+            try { await Task.Delay(delay < TimeSpan.Zero ? TimeSpan.Zero : delay, token); }
             catch (OperationCanceledException) { return; }
             try
             {
                 await _inbox.Writer.WriteAsync(() =>
                 {
                     if (_finished || token.IsCancellationRequested) return Task.CompletedTask;
-                    var step = _rules.Timeout(captured);
-                    if (mulligan)
+                    if (_match.Actions.Count != actionIndex || _match.SeatToAct != seat) return Task.CompletedTask;
+                    var action = ai ? _ai!.NextAction(_match, seat) ?? MythicAction.TimeOut(seat) : MythicAction.TimeOut(seat);
+                    var result = _match.Apply(action);
+                    if (!result.Ok && ai)
                     {
-                        var other = captured == "a" ? "b" : "a";
-                        if (step.Ok && !step.Snapshot.GameOver && step.Snapshot.Phase == "mulligan")
-                        {
-                            Commit(step);
-                            step = _rules.Timeout(other);
-                        }
+                        _logger.LogWarning("Match {MatchId} AI input was refused ({Error}); timing the seat out", Id, result.Error);
+                        action = MythicAction.TimeOut(seat);
+                        result = _match.Apply(action);
                     }
-                    if (step.Ok) Commit(step);
+                    if (result.Ok) Commit(action, result);
+                    else _logger.LogError("Match {MatchId} could not time out seat {Seat}: {Error}", Id, seat, result.Error);
                     return Task.CompletedTask;
                 }, CancellationToken.None);
             }
@@ -629,16 +440,17 @@ public sealed class MatchActor
         });
     }
 
-    void ArmGrace(string seat)
+    void ArmGrace(int seat)
     {
-        if (_grace <= TimeSpan.Zero || _finished)
+        if (_finished) return;
+        if (_grace <= TimeSpan.Zero)
         {
-            if (_grace <= TimeSpan.Zero) Commit(_rules.Forfeit(seat, "disconnect"));
+            Finish(1 - seat, "disconnect");
             return;
         }
         var cts = new CancellationTokenSource();
-        if (seat == "a") { _graceA?.Cancel(); _graceA = cts; }
-        else { _graceB?.Cancel(); _graceB = cts; }
+        _graceTimers[seat]?.Cancel();
+        _graceTimers[seat] = cts;
         var token = cts.Token;
         _ = Task.Run(async () =>
         {
@@ -649,9 +461,8 @@ public sealed class MatchActor
                 await _inbox.Writer.WriteAsync(() =>
                 {
                     if (_finished || token.IsCancellationRequested) return Task.CompletedTask;
-                    var playerId = seat == "a" ? PlayerA : PlayerB;
-                    if (_subs.ContainsKey(playerId)) return Task.CompletedTask;
-                    Commit(_rules.Forfeit(seat, "disconnect"));
+                    if (_subs.ContainsKey(_seats[seat].PlayerId)) return Task.CompletedTask;
+                    Finish(1 - seat, "disconnect");
                     return Task.CompletedTask;
                 }, CancellationToken.None);
             }
@@ -659,10 +470,10 @@ public sealed class MatchActor
         });
     }
 
-    void CancelGrace(string seat)
+    void CancelGrace(int seat)
     {
-        if (seat == "a") { _graceA?.Cancel(); _graceA = null; }
-        else { _graceB?.Cancel(); _graceB = null; }
+        _graceTimers[seat]?.Cancel();
+        _graceTimers[seat] = null;
     }
 
     async Task<T> Enqueue<T>(Func<T> work, CancellationToken ct)

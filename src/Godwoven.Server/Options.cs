@@ -24,10 +24,11 @@ public sealed class ServerOptions
     public int HeartbeatIntervalSeconds { get; set; } = 10;
     public int HeartbeatTimeoutSeconds { get; set; } = 30;
     public int DisconnectGraceSeconds { get; set; } = 20;
-    public int TurnTimeoutSeconds { get; set; } = 45;
-    public int MulliganTimeoutSeconds { get; set; } = 30;
+    /// <summary>Seconds a player has for each input (play, choice or pass). The engine then times the seat out. 0 turns the clock off.</summary>
+    public int TurnTimeoutSeconds { get; set; } = 25;
+    /// <summary>How long the random AI waits before each input, so a client can show the previous one.</summary>
+    public int AiThinkMilliseconds { get; set; } = 900;
     public int ShutdownDrainSeconds { get; set; } = 8;
-    public int RoundLimit { get; set; } = 6;
     public int HelloTimeoutSeconds { get; set; } = 5;
     public int MatchRetentionSeconds { get; set; } = 600;
     public int RematchWindowSeconds { get; set; } = 60;

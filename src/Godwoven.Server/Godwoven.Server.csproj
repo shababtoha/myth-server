@@ -6,7 +6,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\external\yggdrasil\Yggdrasil\Runtime\Rules\Yggdrasil.Rules.csproj" />
     <ProjectReference Include="..\..\external\yggdrasil\Yggdrasil\Runtime\Protocol\Yggdrasil.Protocol.csproj" />
-    <ProjectReference Include="..\..\external\yggdrasil\Yggdrasil\Runtime\Catalog\Yggdrasil.Catalog.csproj" />
+    <ProjectReference Include="..\..\external\yggdrasil\Yggdrasil\Runtime\ProtocolMythic\Yggdrasil.Protocol.Mythic.csproj" />
     <ProjectReference Include="..\Godwoven.Persistence\Godwoven.Persistence.csproj" />
   </ItemGroup>
   <ItemGroup>

@@ -8,6 +8,7 @@ using Godwoven.Persistence;
 using Godwoven.Server.Stores;
 using Microsoft.Extensions.Options;
 using Yggdrasil.Protocol;
+using Yggdrasil.Rules.Mythic;
 using Codec = Yggdrasil.Protocol.Protocol;
 
 namespace Godwoven.Server.Matches;
@@ -31,8 +32,15 @@ public sealed class GameCoordinator : IGameCoordinator
         public string? RoomCode;
         public string? MatchId;
         public string? RematchId;
+        /// <summary>The faction from the last queue.join, room.create or room.join. Null is random.</summary>
+        public string? Faction;
         public ChannelWriter<Envelope>? Sink;
     }
+
+    /// <summary>The random AI's player row. It exists so match history can name both seats.</summary>
+    public const string AiPlayerId = "ai-random";
+    public const string AiDisplayName = "Random AI";
+    public const string AiMode = "ai";
 
     sealed class RematchOffer
     {
@@ -60,6 +68,7 @@ public sealed class GameCoordinator : IGameCoordinator
     readonly Dictionary<string, RematchOffer> _rematches = new(StringComparer.Ordinal);
     readonly object _gate = new();
     int _seeds;
+    PlayerRecord? _aiPlayer;
 
     public GameCoordinator(
         IPlayerRepository players,
@@ -123,17 +132,20 @@ public sealed class GameCoordinator : IGameCoordinator
                 Msg.SessionPing => Envelope.Result(id, Msg.SessionPong, new PongPayload { Nonce = Body<PingPayload>(payload)?.Nonce }),
                 Msg.SessionPong => Envelope.Result(id, Msg.SessionPong, new PongPayload { Ok = true }),
                 Msg.SessionResume => await ResumeAsync(player.Id, id, payload, sink, ct),
-                Msg.QueueJoin => await JoinQueueAsync(player, id, Body<QueueJoinPayload>(payload)?.Mode, sink, ct),
+                Msg.QueueJoin or Msg.RoomCreate or Msg.RoomJoin when !V3Wire.TryFaction(payload, out _) =>
+                    Envelope.Error(id, Err.Payload, "faction must be one of " + string.Join(", ", MythicDecks.Factions) + ", or left out for a random faction."),
+                Msg.QueueJoin => await JoinQueueAsync(player, id, Body<QueueJoinPayload>(payload)?.Mode, Faction(payload), sink, ct),
                 Msg.QueueLeave => LeaveQueue(player.Id, id),
-                Msg.RoomCreate => CreateRoom(player, id),
-                Msg.RoomJoin => JoinRoom(player, id, Body<RoomJoinPayload>(payload)?.Code ?? ""),
+                Msg.RoomCreate => CreateRoom(player, id, Faction(payload)),
+                Msg.RoomJoin => JoinRoom(player, id, Body<RoomJoinPayload>(payload)?.Code ?? "", Faction(payload)),
                 Msg.RoomLeave => LeaveRoom(player.Id, id),
                 Msg.RoomStart => await StartRoomAsync(player, id, sink, ct),
                 Msg.MatchRematch => await RematchAsync(player, id, ct),
                 Msg.MatchLeave or Msg.MatchConcede => await LeaveOrConcedeAsync(player, type, id, payload, ct),
+                Msg.V3Play or Msg.V3Choose or Msg.V3Pass or Msg.MatchForfeit => await MatchCommandAsync(player.Id, type, id, payload, ct),
                 Msg.MatchMulligan or Msg.MatchPlay or Msg.MatchTarget or Msg.MatchFinish or Msg.MatchMove
                     or Msg.MatchResurrect or Msg.MatchForecast or Msg.MatchLane or Msg.MatchDiscard or Msg.MatchSkip
-                    or Msg.MatchPass or Msg.MatchForfeit => await MatchCommandAsync(player.Id, type, id, payload, ct),
+                    or Msg.MatchPass => Envelope.Error(id, Err.UnknownType, type + " belongs to the retired v2 match. Send match.v3.play, match.v3.choose or match.v3.pass."),
                 _ => Envelope.Error(id, Err.UnknownType, "Unknown message type " + type + ".")
             };
             if (result.Kind == "error")
@@ -200,9 +212,10 @@ public sealed class GameCoordinator : IGameCoordinator
         _metrics.QueueDepth(_matchmaker.Count());
     }
 
-    async Task<Envelope> JoinQueueAsync(PlayerRecord player, string id, string? mode, ChannelWriter<Envelope> sink, CancellationToken ct)
+    async Task<Envelope> JoinQueueAsync(PlayerRecord player, string id, string? mode, string? faction, ChannelWriter<Envelope> sink, CancellationToken ct)
     {
         Pairing? pairing;
+        var vsAi = string.Equals(mode, AiMode, StringComparison.OrdinalIgnoreCase);
         lock (_gate)
         {
             var presence = Require(player.Id);
@@ -210,6 +223,20 @@ public sealed class GameCoordinator : IGameCoordinator
             if (presence.RematchId != null) CloseRematch(presence.RematchId, "queued", player.Id);
             if (presence.MatchId != null) return Envelope.Error(id, Err.AlreadyInMatch, "Leave the current match before queueing.", presence.MatchId);
             if (presence.RoomCode != null) return Envelope.Error(id, Err.AlreadyInRoom, "Leave the friend room before queueing.");
+            if (presence.QueueMode != null) return Envelope.Error(id, Err.AlreadyQueued, "You are already in a queue.");
+            presence.Faction = faction;
+            pairing = null;
+        }
+        if (vsAi)
+        {
+            var bot = await AiPlayerAsync(ct);
+            var aiMatchId = await BeginMatchAsync(player, bot, AiMode, ct);
+            return Envelope.Result(id, Msg.QueueJoin, new QueueResult { Queued = false, Matched = true, MatchId = aiMatchId, Mode = AiMode }, aiMatchId);
+        }
+        lock (_gate)
+        {
+            var presence = Require(player.Id);
+            if (presence.MatchId != null) return Envelope.Error(id, Err.AlreadyInMatch, "Leave the current match before queueing.", presence.MatchId);
             if (presence.QueueMode != null) return Envelope.Error(id, Err.AlreadyQueued, "You are already in a queue.");
             try
             {
@@ -242,7 +269,7 @@ public sealed class GameCoordinator : IGameCoordinator
         }
     }
 
-    Envelope CreateRoom(PlayerRecord player, string id)
+    Envelope CreateRoom(PlayerRecord player, string id, string? faction)
     {
         lock (_gate)
         {
@@ -254,11 +281,12 @@ public sealed class GameCoordinator : IGameCoordinator
             try { room = _rooms.Create(player); }
             catch (InvalidOperationException) { return Envelope.Error(id, Err.AlreadyInRoom, "You are already in a room."); }
             presence.RoomCode = room.Code;
+            presence.Faction = faction;
             return Envelope.Result(id, Msg.RoomCreate, RoomPayload(room));
         }
     }
 
-    Envelope JoinRoom(PlayerRecord player, string id, string code)
+    Envelope JoinRoom(PlayerRecord player, string id, string code, string? faction)
     {
         lock (_gate)
         {
@@ -278,6 +306,7 @@ public sealed class GameCoordinator : IGameCoordinator
                 return Envelope.Error(id, codeName, message);
             }
             presence.RoomCode = room!.Code;
+            presence.Faction = faction;
             Require(room.Host.Id).Sink?.TryWrite(Envelope.Event(Msg.RoomUpdated, RoomPayload(room)));
             return Envelope.Result(id, Msg.RoomJoin, RoomPayload(room));
         }
@@ -335,8 +364,8 @@ public sealed class GameCoordinator : IGameCoordinator
             if (presence.MatchId == null || !_matches.TryGetValue(presence.MatchId, out match))
                 return Envelope.Error(id, Err.NotInMatch, "You are not in a match.");
         }
-        var step = await match.CommandAsync(playerId, type, payload, ct);
-        if (!step.Ok) return Envelope.Error(id, step.ErrorCode, step.ErrorMessage, match.Id);
+        var reply = await match.CommandAsync(playerId, type, payload, ct);
+        if (!reply.Ok) return Envelope.Error(id, reply.Code, reply.Message, match.Id);
         return Envelope.Result(id, type, new AcceptedPayload { Accepted = true }, match.Id);
     }
 
@@ -429,14 +458,17 @@ public sealed class GameCoordinator : IGameCoordinator
         }
         var after = Body<ResumeCommand>(payload)?.AfterSeq ?? 0;
         var attached = await match.AttachAsync(playerId, after, sink, ct);
-        return Envelope.Result(id, Msg.SessionResume, new ResumeResult
+        return V3Wire.Result(id, Msg.SessionResume, V3Wire.Element(new V3ResumeResult
         {
             MatchId = match.Id,
             YourSeat = attached.Seat,
+            SeatIndex = attached.SeatIndex,
             CurrentSeq = attached.CurrentSeq,
-            Snapshot = attached.Snapshot,
+            Info = attached.Info,
+            State = attached.State,
+            Clock = attached.Clock,
             Events = attached.Events.ToArray()
-        }, match.Id);
+        }), match.Id);
     }
 
     async Task<string> BeginMatchAsync(PlayerRecord first, PlayerRecord second, string mode, CancellationToken ct, string? previousMatchId = null)
@@ -445,12 +477,22 @@ public sealed class GameCoordinator : IGameCoordinator
         ChannelWriter<Envelope>? sinkB;
         var id = Guid.NewGuid().ToString("N");
         var seed = HashCode.Combine(id, Interlocked.Increment(ref _seeds), _clock.UtcNow.Ticks);
-        if (seed == int.MinValue) seed = 1;
+        if (seed == int.MinValue || seed == 0) seed = 1;
+        string? factionA;
+        string? factionB;
+        lock (_gate)
+        {
+            factionA = _presence.TryGetValue(first.Id, out var a) ? a.Faction : null;
+            factionB = _presence.TryGetValue(second.Id, out var b) ? b.Faction : null;
+        }
+        var random = new Random(seed);
         var actor = new MatchActor(
-            id, mode, first.Id, first.DisplayName, second.Id, second.DisplayName,
-            seed == 0 ? 1 : seed, _options.RoundLimit,
+            id, mode,
+            new MatchSeat(first.Id, first.DisplayName, factionA ?? PickFaction(random), IsAi(first.Id)),
+            new MatchSeat(second.Id, second.DisplayName, factionB ?? PickFaction(random), IsAi(second.Id)),
+            seed,
             TimeSpan.FromSeconds(_options.TurnTimeoutSeconds),
-            TimeSpan.FromSeconds(_options.MulliganTimeoutSeconds),
+            TimeSpan.FromMilliseconds(Math.Max(0, _options.AiThinkMilliseconds)),
             TimeSpan.FromSeconds(_options.DisconnectGraceSeconds),
             _logger, _journal);
         actor.OnFinished = ReleaseForRematch;
@@ -463,16 +505,8 @@ public sealed class GameCoordinator : IGameCoordinator
         lock (_gate)
         {
             _matches[id] = actor;
-            var a = Require(first.Id);
-            var b = Require(second.Id);
-            a.MatchId = id;
-            b.MatchId = id;
-            a.QueueMode = null;
-            b.QueueMode = null;
-            a.RoomCode = null;
-            b.RoomCode = null;
-            sinkA = a.Sink;
-            sinkB = b.Sink;
+            sinkA = Seat(first.Id, id);
+            sinkB = Seat(second.Id, id);
             _metrics.QueueDepth(_matchmaker.Count());
         }
         _metrics.MatchOpened();
@@ -500,6 +534,31 @@ public sealed class GameCoordinator : IGameCoordinator
         await actor.StartAsync(ct);
         _ = ObserveEnd(actor);
         return id;
+    }
+
+    ChannelWriter<Envelope>? Seat(string playerId, string matchId)
+    {
+        if (IsAi(playerId)) return null;
+        var presence = Require(playerId);
+        presence.MatchId = matchId;
+        presence.QueueMode = null;
+        presence.RoomCode = null;
+        return presence.Sink;
+    }
+
+    static bool IsAi(string playerId) => playerId == AiPlayerId;
+
+    static string PickFaction(Random random) => MythicDecks.Factions[random.Next(MythicDecks.Factions.Length)];
+
+    static string? Faction(JsonElement? payload) => V3Wire.TryFaction(payload, out var faction) ? faction : null;
+
+    async Task<PlayerRecord> AiPlayerAsync(CancellationToken ct)
+    {
+        var cached = _aiPlayer;
+        if (cached != null) return cached;
+        var created = await _players.GetOrCreateAsync(new TokenIdentity(AiPlayerId, AiDisplayName), ct);
+        _aiPlayer = created;
+        return created;
     }
 
     public async Task RebindAsync(string playerId, ChannelWriter<Envelope> sink, CancellationToken ct)
@@ -596,20 +655,26 @@ public sealed class GameCoordinator : IGameCoordinator
             ClearMatch(actor.PlayerA, actor.Id);
             ClearMatch(actor.PlayerB, actor.Id);
             if (_rematches.ContainsKey(actor.Id)) return;
-            if (!_presence.TryGetValue(actor.PlayerA, out var seatA) || !_presence.TryGetValue(actor.PlayerB, out var seatB))
-                return;
+            _presence.TryGetValue(actor.PlayerA, out var seatA);
+            _presence.TryGetValue(actor.PlayerB, out var seatB);
+            var first = seatA?.Player ?? (IsAi(actor.PlayerA) ? _aiPlayer : null);
+            var second = seatB?.Player ?? (IsAi(actor.PlayerB) ? _aiPlayer : null);
+            if (first == null || second == null) return;
             var window = TimeSpan.FromSeconds(Math.Max(1, _options.RematchWindowSeconds));
             offer = new RematchOffer
             {
                 MatchId = actor.Id,
                 Mode = actor.Mode,
-                First = seatA.Player,
-                Second = seatB.Player,
+                First = first,
+                Second = second,
+                // The AI always wants a rematch.
+                FirstAccepted = IsAi(first.Id),
+                SecondAccepted = IsAi(second.Id),
                 ExpiresAt = _clock.UtcNow.Add(window)
             };
             _rematches[actor.Id] = offer;
-            seatA.RematchId = actor.Id;
-            seatB.RematchId = actor.Id;
+            if (seatA != null) seatA.RematchId = actor.Id;
+            if (seatB != null) seatB.RematchId = actor.Id;
         }
         _ = ExpireRematchAsync(offer);
     }

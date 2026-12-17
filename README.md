@@ -78,7 +78,7 @@ dotnet run --project tools/Godwoven.Cli -- --url http://localhost:8080 --mode fr
 dotnet run --project tools/Godwoven.Cli -- --url http://localhost:8080 --mode session
 ```
 
-The CLI logs in two guests, queues them or seats them in a private room, and plays the battle catalog until `match.game_over`.
+The CLI logs in two guests, queues them or seats them in a private room, and plays the v3 match until `match.game_over`. `--mode ai` logs in one guest and plays the server's random AI. `--faction GREEK|NORSE|ROMAN` picks the faction.
 
 ## Tests
 
@@ -113,8 +113,8 @@ GitHub Actions runs the test suite, the image build, and the compose end-to-end 
 | `Server:HeartbeatIntervalSeconds` | 10 | How often the server sends `session.ping`. |
 | `Server:HeartbeatTimeoutSeconds` | 30 | Silence after which the socket is closed. |
 | `Server:DisconnectGraceSeconds` | 20 | How long a dropped match waits before a forfeit. `0` forfeits immediately. |
-| `Server:TurnTimeoutSeconds` / `MulliganTimeoutSeconds` | 45 / 30 | `0` disables that clock. |
-| `Server:RoundLimit` | 6 | Practice rounds before the engine ends the match. |
+| `Server:TurnTimeoutSeconds` | 25 | Seconds per input before the server times the seat out. `0` disables the clock. |
+| `Server:AiThinkMilliseconds` | 900 | The random AI's pause before each input. |
 | `Server:MatchRetentionSeconds` | 600 | How long a finished match can still be resumed. |
 | `Server:ShutdownDrainSeconds` | 8 | How long `/ready` stays failing while sockets close. |
 
@@ -122,4 +122,4 @@ GitHub Actions runs the test suite, the image build, and the compose end-to-end 
 
 ## Rules
 
-Rules, protocol, and the battle catalog live in the `external/yggdrasil` submodule (`Yggdrasil.Rules`, `Yggdrasil.Protocol`, and `Yggdrasil.Catalog`). The pin is the commit recorded by the submodule. It moves to tag `v0.1.0` once that release exists. Clone with `git submodule update --init --recursive`.
+Rules and protocol live in the `external/yggdrasil` submodule (`Yggdrasil.Rules` with the v0.3 `Mythic` engine, `Yggdrasil.Protocol`, and `Yggdrasil.Protocol.Mythic`). The pin is the commit recorded by the submodule. It moves to tag `v0.1.0` once that release exists. Clone with `git submodule update --init --recursive`.
