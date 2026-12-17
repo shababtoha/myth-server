@@ -1,3 +1,4 @@
+using Godwoven.Server.Matches;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -135,37 +136,34 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         var leftQueue = await extra.Client.CommandAsync(Msg.QueueLeave, new EmptyPayload());
         Assert.Equal("result", leftQueue.Kind);
         Assert.True(WireRead.Bool(leftQueue.Payload, "left"));
-        await WaitFor(left.Client, Msg.MatchStarted, TimeSpan.FromSeconds(10));
-        var startedView = left.Client.History.Last(item => item.Type == Msg.MatchStarted);
-        Assert.Equal("Left", WireRead.String(startedView.Payload, "yourName"));
-        Assert.Equal("Right", WireRead.String(startedView.Payload, "opponentName"));
+        await WaitFor(left.Client, V3Msg.Started, TimeSpan.FromSeconds(10));
+        var startedView = left.Client.History.Last(item => item.Type == V3Msg.Started);
+        var startedSeats = startedView.Payload!.Value.GetProperty("seats");
+        Assert.Equal("Left", startedSeats[0].GetProperty("name").GetString());
+        Assert.Equal("Right", startedSeats[1].GetProperty("name").GetString());
 
         var unknown = await left.Client.CommandAsync("match.nope", new EmptyPayload());
         Assert.Equal(Err.UnknownType, WireRead.String(unknown.Payload, "code"));
-        var early = await left.Client.CommandAsync(Msg.MatchPlay, new PlayPayload { CardId = "GR01", Lane = "offense", Index = 0 });
-        Assert.Equal(Err.Phase, WireRead.String(early.Payload, "code"));
 
-        Assert.Equal("result", (await left.Client.CommandAsync(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() })).Kind);
-        Assert.Equal("result", (await right.Client.CommandAsync(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() })).Kind);
-        var leftReady = await WaitPrompt(left.Client, "ready");
-        var rightReady = await WaitPrompt(right.Client, "ready");
-        var waiting = WireRead.Bool(leftReady, "awaitingYou") ? right : left;
-        var late = await waiting.Client.CommandAsync(Msg.MatchPlay, new PlayPayload { CardId = "NOPE", Lane = "offense", Index = 0 });
+        await WaitFor(left.Client, Msg.V3State, TimeSpan.FromSeconds(10));
+        var leftState = left.Client.History.Last(item => item.Type == Msg.V3State).ReadPayload<V3StateView>()!;
+        var waiting = leftState.SeatToAct == 0 ? right : left;
+        var late = await waiting.Client.CommandAsync(Msg.V3Pass, new EmptyPayload());
         Assert.Equal(Err.NotYourTurn, WireRead.String(late.Payload, "code"));
-        var actor = WireRead.Bool(leftReady, "awaitingYou") ? left : right;
-        var illegal = await actor.Client.CommandAsync(Msg.MatchPlay, new PlayPayload { CardId = "NOPE", Lane = "offense", Index = 0 });
+        var actor = leftState.SeatToAct == 0 ? left : right;
+        var illegal = await actor.Client.CommandAsync(Msg.V3Play, new V3PlayPayload { CardInstanceId = 9999, Lane = 0, Stance = "Offense" });
         Assert.Equal(Err.Illegal, WireRead.String(illegal.Payload, "code"));
 
         await left.DisposeAsync();
         await using var resumed = await Connect(host, left.Login);
         var resume = await resumed.Client.CommandAsync(Msg.SessionResume, new ResumeCommand { AfterSeq = 0 });
         Assert.Equal("result", resume.Kind);
-        var resumedBody = resume.ReadPayload<ResumeResult>();
-        Assert.Equal(matchId, resumedBody?.MatchId);
-        Assert.NotNull(resumedBody?.Snapshot);
-        var replay = resumedBody?.Events ?? Array.Empty<Envelope>();
+        Assert.Equal(matchId, WireRead.String(resume.Payload, "matchId"));
+        Assert.Equal(0, resume.Payload!.Value.GetProperty("state").GetProperty("yourSeat").GetInt32());
+        var replay = resume.Payload!.Value.GetProperty("events").EnumerateArray()
+            .Select(item => item.Deserialize(ProtocolJsonContext.Default.Envelope)!).ToList();
         Assert.NotEmpty(replay);
-        Assert.Contains(replay, item => item.Type == Msg.MatchStarted);
+        Assert.Contains(replay, item => item.Type == V3Msg.Started);
         long previous = 0;
         foreach (var item in replay)
         {
@@ -182,14 +180,15 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
 
         var archived = await WaitUntilArchived(host, matchId!);
         Assert.Equal("casual", archived.Mode);
-        Assert.Equal("battle-catalog", archived.Catalog);
+        Assert.Equal(MatchActor.CatalogId, archived.Catalog);
         Assert.NotEqual("", archived.FactionA);
         Assert.NotNull(archived.EndedAt);
         var events = await host.Services.GetRequiredService<IMatchJournal>().ReadAsync(matchId!, 0, CancellationToken.None);
-        Assert.Contains(events, item => item.Type == Msg.CardPlayed);
+        Assert.Contains(events, item => item.Type == Msg.V3Resolved && item.PayloadJson.Contains("CardPlayed", StringComparison.Ordinal));
         Assert.Contains(events, item => item.Type == Msg.GameOver);
         Assert.Equal(events.Select(item => item.Seq).OrderBy(seq => seq).ToList(), events.Select(item => item.Seq).Distinct().OrderBy(seq => seq).ToList());
-        var started = events.First(item => item.Type == Msg.MatchStarted);
+        var started = events.First(item => item.Type == V3Msg.Started);
+        Assert.Contains("\"deck\"", started.PayloadJson, StringComparison.Ordinal);
         Assert.DoesNotContain("yourHand", started.PayloadJson, StringComparison.Ordinal);
     }
 
@@ -209,9 +208,7 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         var matched = await loser.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "ranked" });
         var matchId = WireRead.String(matched.Payload, "matchId");
         Assert.False(string.IsNullOrWhiteSpace(matchId));
-        await WaitFor(winner.Client, Msg.MatchStarted, TimeSpan.FromSeconds(10));
-        await winner.Client.CommandAsync(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() });
-        await loser.Client.CommandAsync(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() });
+        await WaitFor(winner.Client, V3Msg.Started, TimeSpan.FromSeconds(10));
         var forfeited = await loser.Client.CommandAsync(Msg.MatchForfeit, new EmptyPayload());
         Assert.Equal("result", forfeited.Kind);
         await WaitFor(winner.Client, Msg.GameOver, TimeSpan.FromSeconds(10));
@@ -266,7 +263,7 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
             ScriptedSeat.PlayUntilOver(hostSeat.Client, play.Token, TimeSpan.FromSeconds(15)),
             ScriptedSeat.PlayUntilOver(guest.Client, play.Token, TimeSpan.FromSeconds(15)));
         Assert.Contains(hostSeat.Client.History, item => item.Type == Msg.GameOver);
-        Assert.Contains(guest.Client.History, item => item.Type == Msg.CombatResolved);
+        Assert.Contains(guest.Client.History, item => item.Type == Msg.V3Resolved);
         var archived = await WaitUntilArchived(host, matchId!);
         Assert.Equal("private", archived.Mode);
         Assert.NotNull(archived.EndedAt);
@@ -299,9 +296,7 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
     {
         await using var host = Host(new Dictionary<string, string?>
         {
-            ["Server:TurnTimeoutSeconds"] = "1",
-            ["Server:MulliganTimeoutSeconds"] = "30",
-            ["Server:RoundLimit"] = "2"
+            ["Server:TurnTimeoutSeconds"] = "1"
         });
         var http = host.CreateClient();
         await using var left = await Connect(host, await GodwovenClient.GuestAsync(http, "SlowA"));
@@ -309,9 +304,8 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         await left.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         var matched = await right.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         var matchId = WireRead.String(matched.Payload, "matchId");
-        await left.Client.CommandAsync(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() });
-        await right.Client.CommandAsync(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() });
-        await WaitFor(left.Client, Msg.GameOver, TimeSpan.FromSeconds(20));
+        // Nobody plays: each seat is timed out, every round is a tie, and the match ends after round 9.
+        await WaitFor(left.Client, Msg.GameOver, TimeSpan.FromSeconds(90));
         var archived = await WaitUntilArchived(host, matchId!);
         Assert.NotNull(archived.EndedAt);
         Assert.NotEqual("ongoing", archived.Outcome);
@@ -326,7 +320,7 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         await using var right = await Connect(host, await GodwovenClient.GuestAsync(http, "StopB"));
         await left.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         await right.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
-        await WaitFor(left.Client, Msg.MatchStarted, TimeSpan.FromSeconds(10));
+        await WaitFor(left.Client, V3Msg.Started, TimeSpan.FromSeconds(10));
         var ready = Task.Run(async () =>
         {
             var deadline = DateTime.UtcNow.AddSeconds(5);
@@ -352,7 +346,7 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
     [Fact(Timeout = 180000)]
     public async Task Twenty_matches_run_at_once_and_all_are_archived()
     {
-        await using var host = Host(new Dictionary<string, string?> { ["Server:RoundLimit"] = "2" });
+        await using var host = PlayHost();
         var http = host.CreateClient();
         var seats = new List<Seat>();
         var matchIds = new List<string>();
@@ -430,6 +424,23 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         Assert.False(string.IsNullOrWhiteSpace(WireRead.String(repaired.Payload, "matchId")));
     }
 
+    [Fact]
+    public async Task A_match_against_the_ai_is_archived_with_the_ai_seat()
+    {
+        await using var host = PlayHost();
+        var http = host.CreateClient();
+        await using var solo = await Connect(host, await GodwovenClient.GuestAsync(http, "Solo"));
+        var joined = await solo.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "ai" });
+        var matchId = WireRead.String(joined.Payload, "matchId");
+        Assert.False(string.IsNullOrWhiteSpace(matchId));
+        using var play = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await ScriptedSeat.PlayUntilOver(solo.Client, play.Token, TimeSpan.FromSeconds(15));
+        var archived = await WaitUntilArchived(host, matchId!);
+        Assert.Equal("ai", archived.Mode);
+        Assert.Equal("ai", archived.Mode);
+        Assert.NotNull(archived.EndedAt);
+    }
+
     PostgresHost PlayHost() => Host(null);
 
     PostgresHost Host(Dictionary<string, string?>? overrides) => new(_postgres.ConnectionString, overrides);
@@ -497,19 +508,6 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         throw new TimeoutException("Did not observe " + type + ".");
     }
 
-    static async Task<JsonElement> WaitPrompt(GodwovenClient client, string phase)
-    {
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (DateTime.UtcNow < deadline)
-        {
-            var prompt = client.History.LastOrDefault(item =>
-                item.Type == Msg.MatchPrompt && WireRead.String(item.Payload, "phase") == phase);
-            if (prompt?.Payload is { } payload) return payload;
-            await Task.Delay(20);
-        }
-        throw new TimeoutException("No " + phase + " prompt.");
-    }
-
     static async Task<ArchivedMatch> WaitUntilArchived(PostgresHost host, string matchId)
     {
         var journal = host.Services.GetRequiredService<IMatchJournal>();
@@ -546,9 +544,8 @@ public sealed class PostgresHost : WebApplicationFactory<Program>
         Set(builder, "ConnectionStrings:Godwoven", _connectionString);
         Set(builder, "Auth:SigningKey", AuthOptions.DevSigningKey);
         Set(builder, "Server:TurnTimeoutSeconds", "0");
-        Set(builder, "Server:MulliganTimeoutSeconds", "0");
+        Set(builder, "Server:AiThinkMilliseconds", "0");
         Set(builder, "Server:DisconnectGraceSeconds", "30");
-        Set(builder, "Server:RoundLimit", "4");
         Set(builder, "Server:RematchWindowSeconds", "60");
         Set(builder, "Server:HeartbeatIntervalSeconds", "30");
         Set(builder, "Server:HeartbeatTimeoutSeconds", "90");

@@ -2,6 +2,7 @@ using System.Net.WebSockets;
 using Godwoven.Client;
 using Yggdrasil.Protocol;
 using Godwoven.Server;
+using Godwoven.Server.Matches;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -15,9 +16,8 @@ public class GodwovenApp : WebApplicationFactory<Program>
         builder.UseSetting("Database:Disable", "true");
         builder.UseSetting("Auth:SigningKey", AuthOptions.DevSigningKey);
         builder.UseSetting("Server:TurnTimeoutSeconds", "0");
-        builder.UseSetting("Server:MulliganTimeoutSeconds", "0");
+        builder.UseSetting("Server:AiThinkMilliseconds", "0");
         builder.UseSetting("Server:DisconnectGraceSeconds", "30");
-        builder.UseSetting("Server:RoundLimit", "4");
         builder.UseSetting("Server:HeartbeatIntervalSeconds", "30");
         builder.UseSetting("Server:HeartbeatTimeoutSeconds", "90");
         builder.UseSetting("Server:RateLimitPerSecond", "100");
@@ -92,10 +92,11 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
         await aria.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         var matched = await bryn.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         var firstId = WireRead.String(matched.Payload, "matchId");
-        var started = await WaitUntil(aria, item => item.Type == Msg.MatchStarted, Cancel());
-        Assert.Equal("Aria", WireRead.String(started.Payload, "yourName"));
-        Assert.Equal("Bryn", WireRead.String(started.Payload, "opponentName"));
-        Assert.Equal("Aria", started.ReadPayload<MatchStartedPayload>()?.Seats?["a"].Name);
+        var started = await WaitUntil(aria, item => item.Type == V3Msg.Started, Cancel());
+        var seats = started.Payload!.Value.GetProperty("seats");
+        Assert.Equal("Aria", seats[0].GetProperty("name").GetString());
+        Assert.Equal("Bryn", seats[1].GetProperty("name").GetString());
+        Assert.Equal(0, started.Payload!.Value.GetProperty("yourSeat").GetInt32());
 
         var conceded = await aria.CommandAsync(Msg.MatchConcede, new EmptyPayload());
         Assert.Equal("result", conceded.Kind);
@@ -112,7 +113,7 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
         Assert.True(WireRead.Bool(again.Payload, "matched"));
         var secondId = WireRead.String(again.Payload, "matchId");
         Assert.NotEqual(firstId, secondId);
-        await WaitUntil(aria, item => item.Type == Msg.MatchStarted && item.MatchId == secondId, Cancel());
+        await WaitUntil(aria, item => item.Type == V3Msg.Started && item.MatchId == secondId, Cancel());
 
         Assert.Equal("result", (await aria.CommandAsync(Msg.MatchLeave, new EmptyPayload())).Kind);
         var left = await WaitUntil(bryn, item => item.Type == Msg.GameOver && item.MatchId == secondId, Cancel());
@@ -146,15 +147,101 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
     }
 
     [Fact]
-    public async Task A_play_during_mulligan_is_rejected()
+    public async Task Out_of_turn_and_retired_v2_inputs_are_rejected()
     {
         var (a, b) = await Pair("casual");
         await using var _a = a;
         await using var _b = b;
-        var rejected = await a.CommandAsync(Msg.MatchPlay, new PlayPayload { CardId = "RM01", Lane = "offense", Index = 0 });
-        Assert.Equal("error", rejected.Kind);
-        Assert.Equal(Err.Phase, WireRead.String(rejected.Payload, "code"));
+        var state = (await WaitUntil(a, item => item.Type == Msg.V3State, Cancel())).ReadPayload<V3StateView>()!;
+        var waiting = state.SeatToAct == 0 ? b : a;
+        var acting = state.SeatToAct == 0 ? a : b;
+        var early = await waiting.CommandAsync(Msg.V3Pass, new EmptyPayload());
+        Assert.Equal(Err.NotYourTurn, WireRead.String(early.Payload, "code"));
+        var old = await acting.CommandAsync(Msg.MatchPlay, new PlayPayload { CardId = "RM01", Lane = "offense", Index = 0 });
+        Assert.Equal(Err.UnknownType, WireRead.String(old.Payload, "code"));
+        var bogus = await acting.CommandAsync(Msg.V3Play, new V3PlayPayload { CardInstanceId = 99999, Lane = 0, Stance = "Offense" });
+        Assert.Equal(Err.Illegal, WireRead.String(bogus.Payload, "code"));
     }
+
+    [Fact]
+    public async Task Both_seats_get_state_first_then_every_input_resolved()
+    {
+        var (a, b) = await Pair("casual");
+        await using var _a = a;
+        await using var _b = b;
+        var stateA = (await WaitUntil(a, item => item.Type == Msg.V3State, Cancel())).ReadPayload<V3StateView>()!;
+        var stateB = (await WaitUntil(b, item => item.Type == Msg.V3State, Cancel())).ReadPayload<V3StateView>()!;
+        Assert.Equal(0, stateA.YourSeat);
+        Assert.Equal(1, stateB.YourSeat);
+        Assert.Equal(5, stateA.Seats![0].Hand!.Length);
+        Assert.Empty(stateA.Seats![1].Hand!);
+        Assert.Equal(5, stateA.Seats![1].HandCount);
+        var actor = stateA.SeatToAct == 0 ? a : b;
+        var actorState = stateA.SeatToAct == 0 ? stateA : stateB;
+        var play = actorState.LegalPlays![0];
+        var accepted = await actor.CommandAsync(Msg.V3Play, new V3PlayPayload { CardInstanceId = play.CardInstanceId, Lane = play.Lane, Stance = play.Stance });
+        Assert.Equal("result", accepted.Kind);
+        foreach (var seat in new[] { a, b })
+        {
+            var resolved = (await WaitUntil(seat, item => item.Type == Msg.V3Resolved, Cancel())).ReadPayload<V3ResolvedPayload>()!;
+            Assert.Equal(0, resolved.ActionIndex);
+            Assert.Contains(resolved.Events!, e => e.Kind == "CardPlayed" && e.CardInstanceId == play.CardInstanceId);
+            // The turn passes, unless the play opened a choice for the player who made it.
+            Assert.True(resolved.State!.SeatToAct == 1 - actorState.YourSeat || resolved.State.Choice?.Seat == actorState.YourSeat);
+        }
+        var clock = await WaitUntil(a, item => item.Type == V3Msg.Clock, Cancel());
+        Assert.True(clock.Payload!.Value.TryGetProperty("actionIndex", out _));
+    }
+
+    [Fact]
+    public async Task A_guest_plays_the_random_ai_to_game_over()
+    {
+        var http = _app.CreateClient();
+        await using var aria = await Connect(http, "Aria");
+        var joined = await aria.SendCommandAsync(Command(Msg.QueueJoin, """{"mode":"ai","faction":"roman"}"""));
+        Assert.Equal("result", joined.Kind);
+        Assert.Equal("ai", WireRead.String(joined.Payload, "mode"));
+        var started = await WaitUntil(aria, item => item.Type == V3Msg.Started, Cancel());
+        var seats = started.Payload!.Value.GetProperty("seats");
+        Assert.Equal("ROMAN", seats[0].GetProperty("faction").GetString());
+        Assert.True(seats[1].GetProperty("isAi").GetBoolean());
+        await ScriptedSeat.PlayUntilOver(aria, Cancel());
+        var over = aria.History.Last(item => item.Type == Msg.GameOver).ReadPayload<GameOverPayload>()!;
+        Assert.Equal("rounds", over.Reason);
+        Assert.Contains(aria.History, item => item.Type == Msg.V3Resolved && item.ReadPayload<V3ResolvedPayload>()!.Events!.Any(e => e.Seat == 1 && e.Kind == "CardPlayed"));
+
+        var rematch = await aria.CommandAsync(Msg.MatchRematch, new EmptyPayload());
+        Assert.True(WireRead.Bool(rematch.Payload, "matched"));
+        Assert.Equal("result", (await aria.CommandAsync(Msg.MatchConcede, new EmptyPayload())).Kind);
+    }
+
+    [Fact]
+    public async Task Friends_pick_factions_and_a_bad_faction_is_refused()
+    {
+        var http = _app.CreateClient();
+        await using var host = await Connect(http, "Host");
+        await using var guest = await Connect(http, "Guest");
+        var bad = await host.SendCommandAsync(Command(Msg.RoomCreate, """{"faction":"atlantis"}"""));
+        Assert.Equal(Err.Payload, WireRead.String(bad.Payload, "code"));
+        var created = await host.SendCommandAsync(Command(Msg.RoomCreate, """{"faction":"GREEK"}"""));
+        var code = WireRead.String(created.Payload, "code")!;
+        await guest.SendCommandAsync(Command(Msg.RoomJoin, "{\"code\":\"" + code + "\",\"faction\":\"norse\"}"));
+        await host.CommandAsync(Msg.RoomStart, new EmptyPayload());
+        var started = await WaitUntil(guest, item => item.Type == V3Msg.Started, Cancel());
+        var seats = started.Payload!.Value.GetProperty("seats");
+        Assert.Equal("GREEK", seats[0].GetProperty("faction").GetString());
+        Assert.Equal("NORSE", seats[1].GetProperty("faction").GetString());
+        Assert.Equal(1, started.Payload!.Value.GetProperty("yourSeat").GetInt32());
+        await host.CommandAsync(Msg.MatchLeave, new EmptyPayload());
+    }
+
+    static Envelope Command(string type, string json) => new()
+    {
+        Kind = Kind.Command,
+        Type = type,
+        Id = Guid.NewGuid().ToString("N"),
+        Payload = System.Text.Json.JsonDocument.Parse(json).RootElement.Clone()
+    };
 
     [Fact]
     public async Task A_player_can_resume_after_a_dropped_socket()
@@ -167,15 +254,15 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
         await b.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         using var first = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var playing = ScriptedSeat.PlayUntilOver(b, first.Token);
-        await WaitFor(a, Msg.MatchStarted, first.Token);
+        await WaitFor(a, Msg.V3State, first.Token);
         var seen = a.History.Where(item => item.Seq.HasValue).Select(item => item.Seq!.Value).DefaultIfEmpty(0).Max();
         await a.DisposeAsync();
         await using var resumed = await Connect(http, login);
         var resume = await resumed.CommandAsync(Msg.SessionResume, new ResumeCommand { AfterSeq = seen });
         Assert.Equal("result", resume.Kind);
-        var resumedBody = resume.ReadPayload<ResumeResult>();
-        Assert.True((resumedBody?.CurrentSeq ?? 0) >= seen);
-        Assert.NotNull(resumedBody?.Snapshot);
+        Assert.True(WireRead.Long(resume.Payload, "currentSeq") >= seen);
+        Assert.Equal(0, resume.Payload!.Value.GetProperty("state").GetProperty("yourSeat").GetInt32());
+        await WaitFor(resumed, Msg.V3State, first.Token);
         await Task.WhenAll(ScriptedSeat.PlayUntilOver(resumed, first.Token), playing);
         Assert.Contains(resumed.History, item => item.Type == Msg.GameOver);
     }
@@ -230,12 +317,62 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
     static void AssertEvents(GodwovenClient client)
     {
         var types = client.History.Select(item => item.Type).ToHashSet();
-        Assert.Contains(Msg.CardPlayed, types);
-        Assert.Contains(Msg.CombatResolved, types);
-        Assert.Contains(Msg.AbilityTriggered, types);
+        Assert.Contains(V3Msg.Started, types);
+        Assert.Contains(Msg.V3State, types);
+        Assert.Contains(Msg.V3Resolved, types);
         Assert.Contains(Msg.GameOver, types);
+        var kinds = client.History.Where(item => item.Type == Msg.V3Resolved)
+            .SelectMany(item => item.ReadPayload<V3ResolvedPayload>()!.Events!).Select(e => e.Kind).ToHashSet();
+        Assert.Contains("CardPlayed", kinds);
+        Assert.Contains("RoundEnded", kinds);
+        Assert.Contains("MatchEnded", kinds);
         var sequences = client.History.Where(item => item.Seq.HasValue).Select(item => item.Seq!.Value).ToList();
         var ordered = sequences.OrderBy(value => value).ToList();
         Assert.Equal(ordered, sequences.Distinct().OrderBy(value => value).ToList());
+    }
+}
+
+public class PlayClockTests
+{
+    sealed class ClockedApp : GodwovenApp
+    {
+        protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.UseSetting("Server:TurnTimeoutSeconds", "1");
+        }
+    }
+
+    [Fact]
+    public async Task The_server_times_out_an_idle_player()
+    {
+        await using var app = new ClockedApp();
+        var http = app.CreateClient();
+        await using var aria = await Connect(app, http, "Aria");
+        var joined = await aria.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "ai" });
+        Assert.Equal("result", joined.Kind);
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        Envelope? timedOut = null;
+        while (timedOut == null && DateTime.UtcNow < deadline)
+        {
+            timedOut = aria.History.FirstOrDefault(item => item.Type == Msg.V3Resolved
+                && item.ReadPayload<V3ResolvedPayload>()!.Events!.Any(e => e.Kind == "TimedOut" && e.Seat == 0));
+            await Task.Delay(50);
+        }
+        Assert.NotNull(timedOut);
+        var clock = aria.History.First(item => item.Type == V3Msg.Clock && WireRead.Long(item.Payload, "seconds") == 1);
+        Assert.False(string.IsNullOrEmpty(WireRead.String(clock.Payload, "deadline")));
+        await aria.CommandAsync(Msg.MatchConcede, new EmptyPayload());
+    }
+
+    static async Task<GodwovenClient> Connect(GodwovenApp app, HttpClient http, string name)
+    {
+        var login = await GodwovenClient.GuestAsync(http, name);
+        var socket = await app.Server.CreateWebSocketClient().ConnectAsync(
+            new Uri(app.Server.BaseAddress, "ws?access_token=" + Uri.EscapeDataString(login.AccessToken)),
+            CancellationToken.None);
+        var client = new GodwovenClient();
+        await client.AdoptAsync(socket);
+        return client;
     }
 }

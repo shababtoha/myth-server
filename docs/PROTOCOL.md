@@ -141,7 +141,7 @@ Inbound frames are capped at `maxMessageBytes` (default 16384). The default toke
 
 ## Matchmaking
 
-`queue.join` payload `{ "mode": "casual" }` or `{ "mode": "ranked" }`. Any other mode is treated as casual.
+`queue.join` payload `{ "mode": "casual", "faction": "GREEK" }`. `mode` is `casual`, `ranked`, or `ai` (see [Against the AI](#against-the-ai)). Any other mode is treated as casual. `faction` is optional: `GREEK`, `NORSE`, or `ROMAN`, in any case. Leave it out for a random faction. Any other value is `PAYLOAD_INVALID`.
 
 Result while waiting:
 
@@ -190,7 +190,7 @@ When the pairing is a rematch, `queue.matched` and `room.started` also include `
 
 Codes are 6 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`. Matching ignores case.
 
-`room.join` payload `{ "code": "K7QMP2" }`. The guest receives the same room object as the result. The host receives `room.updated` with the same shape.
+`room.create` and `room.join` also take the optional `faction`, as `queue.join` does. `room.join` payload `{ "code": "K7QMP2", "faction": "NORSE" }`. The guest receives the same room object as the result. The host receives `room.updated` with the same shape.
 
 `room.leave` returns `{ "left": true }`. A guest leaving sends the host `room.updated` with `guest: null`. The host leaving closes the room and sends the guest `room.updated` `{ "closed": true, "code": "K7QMP2" }`.
 
@@ -198,167 +198,84 @@ Codes are 6 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`. Matching ignores
 
 Disconnecting before the match starts leaves the room the same way `room.leave` does.
 
-## Match views
+## Match (v3)
 
-Match events that carry a view (`match.started`, `match.state`, `match.prompt`) are projected per seat. The other player's cards are not included. `yourSeat` is `a` or `b` from the engine's player and opponent seats: engine player is `a`, engine opponent is `b`.
+Matches run the v0.3 rules engine (`Yggdrasil.Rules.Mythic`, 60 cards plus Baldr): two lanes, best of 9, first to 5 round wins. The rules are in Yggdrasil's `Docs/MYTHIC-V03.md`. The wire DTOs are in `Yggdrasil.Protocol` (`MythicPayloads.cs`), and the server maps the engine with `MythicProtocol` from `Yggdrasil.Protocol.Mythic`.
 
-Lanes are the two rows the rules engine already uses. Protocol lane `offense` is engine lane 1 (`BattleRow.PlayerOffense` / `PlayMode.Offense`). Protocol lane `defense` is engine lane 0 (`BattleRow.PlayerDefense` / `PlayMode.Support`). Both seats' offense rows face each other. `index` on a play is the insertion index among that seat's living units in the lane, 0 being the leftmost. The engine then recenters the group into slots 0..3. Views report both `slot` and `order`.
+Seats are `0` and `1` inside v3 payloads. Lifecycle messages (`queue.matched`, `room.started`, `match.game_over`, rematch) still say `"a"` and `"b"`. Seat `a` is `0`. Lanes are `0` (I) and `1` (II). Stances are `"Offense"` and `"Defense"`. Every per-seat array of lane numbers, such as `laneScores`, is indexed `seat * 2 + lane`.
 
-```json
-{
-  "yourSeat": "a",
-  "phase": "ready",
-  "awaitingYou": true,
-  "promptSeat": "a",
-  "openingSeat": "a",
-  "round": 1,
-  "roundLimit": 6,
-  "yourEnergy": 5,
-  "opponentEnergy": 5,
-  "yourGlory": 0,
-  "opponentGlory": 0,
-  "yourName": "Aria",
-  "opponentName": "Bryn",
-  "yourHand": [
-    {
-      "cardId": "RM01",
-      "name": "Legionary",
-      "faction": "ROMAN",
-      "classTag": "Human",
-      "tier": "mortal",
-      "energy": 1,
-      "power": 3,
-      "offense": "Strike",
-      "defense": "Guard",
-      "offenseLegal": true,
-      "defenseLegal": false
-    }
-  ],
-  "opponentHandCount": 5,
-  "units": [
-    {
-      "unitId": 100,
-      "cardId": "RM01",
-      "name": "Legionary",
-      "owner": "a",
-      "yours": true,
-      "lane": "offense",
-      "slot": 1,
-      "order": 0,
-      "power": 3,
-      "maxPower": 3,
-      "classTag": "Human",
-      "tier": "mortal",
-      "ward": false,
-      "armor": 0,
-      "shield": false,
-      "fireImmune": false,
-      "halvePhysical": false,
-      "halveAllDamage": false,
-      "interceptArmed": false
-    }
-  ],
-  "legalTargets": [],
-  "laneEffects": [],
-  "banishedUnitIds": [],
-  "canPass": true,
-  "canFinish": false,
-  "canSkip": false,
-  "forecastChoices": 0,
-  "gameOver": false,
-  "outcome": "ongoing",
-  "message": ""
-}
-```
+### Start
 
-`tier` is `mortal`, `hero`, or `god`, from the engine's `CardCategory`. `classTag` stays the engine string (`Human`, `Hero`, `God`). `offenseLegal` / `defenseLegal` are true only when it is your prompt, the phase can accept a card, you can pay the energy, and the engine accepts that mode on that lane.
+After `queue.matched` or `room.started`, each seat receives, in order and with `seq`:
 
-`phase` is one of `mulligan`, `ready`, `target`, `move`, `resurrect`, `death`, `banish`, `forecast`, `discard`, `lane`, `gameover`.
+1. `match.v3.started`: the match header. It is the same for both seats except `yourSeat`.
 
-`lane` means the engine is in `BattlePhase.LaneChoice`. Zeus's defense (Stormguard) and Apollo's offense (Power of the Sun) both stop here. Send `match.lane`. Both engine lanes are legal: `0` is defense, `1` is offense. The choice covers the whole lane, both seats.
+   ```json
+   {
+     "matchId": "…", "mode": "private", "catalog": "mythic-v0.3", "yourSeat": 0,
+     "roundsToWin": 5, "maxRounds": 9, "playSeconds": 25,
+     "seats": [
+       { "index": 0, "seat": "a", "playerId": "…", "name": "Aria", "faction": "GREEK", "gods": ["GR15", "GR17"], "isAi": false },
+       { "index": 1, "seat": "b", "playerId": "ai-random", "name": "Random AI", "faction": "NORSE", "gods": ["NO15", "NO18"], "isAi": true }
+     ]
+   }
+   ```
 
-`shield` negates the next positive damage instance, then is spent. `fireImmune` is Fire Immunity (Apollo, and any unit that has it). `halvePhysical` is Heracles's Nemean Lion Armor. `halveAllDamage` is Athena's Aegis. `interceptArmed` is Achilles's Over My Dead Body, armed and not yet spent. `hunterMasterId` is set only on an Artemis Hunter (`cardId` `GR20H`, `classTag` `Summon`) and is Artemis's `unitId`. It is omitted on every other unit. Hunters are ordinary units. `classTag` stays `Summon`; `tier` stays `mortal` because the engine category has no summon bucket.
+2. `match.v3.state`: the full `V3StateView` for that seat. Your hand is listed; the other hand is only `handCount`. `seatToAct` says who must act, `choice` is the open choice (if any), and `legalPlays` lists every affordable card, lane and stance for you right now (empty when it is not your turn).
 
-`laneEffects` lists active lane auras. `kind` is `burn`, `lightningImmunity`, `floodPlayer`, or `floodOpponent`. `engineLane` is `0` or `1`. A burn's `remaining` is how many round starts are left. A lightning aura's `expiresAfterRound` is the last round it covers, and `remaining` is `0`. A flood damages only the row of the seat that does not control it, on `engineLane`. `remaining` is how many round starts are left. `floodPlayer` means that row belongs to the seat reading this view. `floodOpponent` means it belongs to the other seat. The same flood is `floodOpponent` for the controller and `floodPlayer` for the victim. Seat `a` is the engine player and seat `b` is the engine opponent, so a flood controlled by seat `a` lands on seat `b`. `banishedUnitIds` are units Hades or Close the Gates removed from the board and from the fallen list. They are not in `units`, they are not legal resurrection targets, and they do not come back.
+Nothing else is needed before the first input. Each player uses a starter deck (two of each Human, one of each Hero) and the faction's default Gods.
 
-Act only when `awaitingYou` is true. During mulligan both seats are awaiting. Afterwards exactly one seat is prompted.
+### Inputs
 
-The opening catalog is `battle-catalog`, the same Unity battle library the client uses (`BattleCardCatalog`). Each seat receives one faction's cards. The opening hand is 10, or the whole faction when it is smaller, and the rest stay in the deck, so a mulligan may name cards that are actually in your hand. An empty `cardIds` array keeps the hand.
+All three are commands. The result is `{ "accepted": true }` or an error. The board change arrives as `match.v3.resolved`, never in the result.
 
-Grain Farmer (`GR05`), King Agamemnon (`GR08`), Loki (`NO17`), and Legionary (`RO01`) are not in the deck. A card whose ability the headless rules cannot build is left out as well and named in the server log. Egyptian cards are not part of the battle catalog.
-
-The match seed is not in any payload. With a known catalog it would reveal the deck order and the faction pair.
-
-## Match commands
-
-Send these only while `awaitingYou` is true, unless noted.
-
-| Type | Payload | Use |
+| Type | Payload | Notes |
 | --- | --- | --- |
-| `match.mulligan` | `{ "cardIds": ["GR01"] }` | Up to 4 distinct cards from your hand. Both seats must mulligan before play. `[]` keeps the hand. |
-| `match.play` | `{ "cardId", "lane", "index" }` | Play that card. `lane` is `offense` or `defense`. |
-| `match.target` | `{ "unitId" }` | Choose a legal target for a strike, support ability, banish, flood mark, or death choice. |
-| `match.finish` | `{}` | Finish a support or banish that allows stopping. Escort needs this after its target. Strikes complete themselves. |
-| `match.move` | `{ "retreat": false }` | Answer a self-move prompt. `false` stays. |
-| `match.resurrect` | `{ "unitId", "lane", "index" }` | Answer a resurrection prompt. |
-| `match.forecast` | `{ "index": 0, "bottom": false }` | Put forecast choice `index` on the top, or the bottom when `bottom` is true. |
-| `match.lane` | `{ "engineLane": 0 }` | Answer a lane-choice prompt. `engineLane` is `0` or `1`. |
-| `match.discard` | `{ "index": 0 }` | Discard that index from the mortal-hand prompt. |
-| `match.skip` | `{}` | Skip a death-choice prompt. |
-| `match.pass` | `{}` | Spend the round's card without playing. Legal in `ready`. |
-| `match.forfeit` | `{}` | The other seat wins immediately. Reason `forfeit`. Legal even during mulligan. |
-| `match.concede` | `{}` | Same as forfeit, with reason `concede`. Legal even when it is not your turn. |
-| `match.leave` | `{}` | Same as forfeit, with reason `leave`. During the rematch window it declines instead of starting a loss. |
-| `match.rematch` | `{}` | Accept a rematch. Only after `match.game_over`, while `rematchMatchId` is set. |
+| `match.v3.play` | `{ "cardInstanceId": 12, "lane": 0, "stance": "Offense" }` | A Hand or God card from `legalPlays`. |
+| `match.v3.choose` | `{ "picks": [57] }` | Answers `state.choice`: between `min` and `max` ids from `options`. |
+| `match.v3.pass` | `{}` | Passes the rest of your round. |
 
-An accepted result is `{ "accepted": true }` plus `matchId`. The events that follow are the effect.
+Errors: `NOT_YOUR_TURN` when `seatToAct` is the other seat, `ILLEGAL_ACTION` (with the engine's reason as `message`) when the engine refuses, `PAYLOAD_INVALID` for a malformed play, `WRONG_PHASE` after the match ended. The retired v2 inputs (`match.play`, `match.mulligan`, `match.target`, …) return `UNKNOWN_TYPE`.
 
-## Match events
+### Resolved
 
-`match.started` is the first sequenced event. Its payload is the seat's view plus:
+Every accepted input, from either seat and including choices, AI inputs and timeouts, produces one `match.v3.resolved` event to both seats:
 
 ```json
-{
-  "catalog": "battle-catalog",
-  "yourFaction": "GREEK",
-  "opponentFaction": "NORSE",
-  "mode": "casual",
-  "slotsPerLane": 4,
-  "lanes": [
-    { "id": "defense", "engineLane": 0 },
-    { "id": "offense", "engineLane": 1 }
-  ],
-  "checkpoints": [4],
-  "seats": {
-    "a": { "playerId": "…", "displayName": "Aria", "name": "Aria" },
-    "b": { "playerId": "…", "displayName": "Bryn", "name": "Bryn" }
-  }
-}
+{ "actionIndex": 14, "events": [ { "index": 61, "kind": "CardPlayed", "seat": 0, "cardId": "RO07", "lane": 0, "text": "Aria played …" } ], "state": { } }
 ```
 
-`checkpoints` are the engine glory rounds (`4`, `7`, `10`) that fall on or before `roundLimit`. Default `roundLimit` is 6, so a match ends when round 6 closes. Glory is awarded by the engine at each checkpoint. The outcome is `a`, `b`, or `draw`.
+`events` are that input's engine events in resolution order, filtered for this seat: the other seat's draws and hands revealed only to them are left out. `state` is this seat's new `V3StateView`. Play the events as animation, then adopt `state`.
 
-`match.state` and `match.prompt` repeat the view. `match.prompt` is the signal to act. Treat `awaitingYou` as the only permission to send a match command. A reconnect may deliver an extra `match.prompt` whose `seq` equals the current sequence and is not a new log entry. Dedupe by `seq`, and still act if `awaitingYou` is true and you have not answered that prompt.
+Use `actionIndex` (or `seq`) to tell inputs apart. Do not use `state.eventCount`: a choice that leads to another choice adds no events, so two `match.v3.resolved` in a row can carry the same `eventCount`.
 
-Public events, in the order the engine produced them:
+### Play clock
 
-| Type | Payload |
-| --- | --- |
-| `match.mulligan_resolved` | `{ "seat", "name", "swapped" }` |
-| `match.turn_started` | `{ "seat", "name", "round" }` |
-| `match.turn_ended` | `{ "seat", "name", "reason" }` where reason is `played`, `passed`, `targeted`, `finished`, or similar |
-| `match.card_played` | `{ "seat", "playerName", "cardId", "name", "tier", "lane", "slot", "unitId", "energy", "power", "mode" }` |
-| `match.unit_moved` | `{ "unitId", "cardId", "fromLane", "fromSlot", "toLane", "toSlot" }` |
-| `match.combat_resolved` | `{ "unitId", "cardId", "damage", "defeated", "remainingPower" }` |
-| `match.ability_triggered` | `{ "seat", "name", "cardId", "ability", "detail" }` |
-| `match.round_advanced` | `{ "fromRound", "toRound", "gloryA", "gloryB", "matchEnded" }` |
-| `match.game_over` | `{ "outcome", "winnerSeat", "winnerName", "reason", "gloryA", "gloryB", "nameA", "nameB" }` |
-| `match.opponent_disconnected` | `{ "seat", "name", "graceSeconds" }` |
-| `match.opponent_reconnected` | `{ "seat", "name" }` |
+The server owns the clock. Each human input has `turnTimeoutSeconds` (default 25). When it runs out, the server applies the engine's `TimeOut` for that seat and sends the result as a normal `match.v3.resolved` with a `TimedOut` event. The engine decides what a timeout means: it passes the turn, two in a row pass the round, and during a choice it takes the first allowed options.
 
-`match.card_played.mode` is the lane that was played (`offense` or `defense`). `match.card_played.name` is the card. `playerName` on that event, and `name` on the other seat events, is the guest display name. `match.ability_triggered.ability` is the engine ability name (`Strike`, `Escort`, `Guard`, `Summon`, `Boost`, `Forecast`, …). Greek notices use the same event. `ability` is the notice kind: `Duel`, `Burn`, `HunterSpawn`, `HunterStrike`, `Banish`, `LaneLightning`, `ShieldRemoved`, `Intercept`, `Destroy`, `DispelPositive`, `DispelNegative`, `ArtemisLane`, or `PowerReduced`. `detail` is `source=<unitId> target=<unitId> lane=<engineLane> amount=<n> detail=<text>`, omitting any piece the notice did not set. `cardId` is the source unit's card when that unit can still be found. Burn ticks and hunter hits are also `match.combat_resolved` events: `damage` is the amount that got through, and `remainingPower` is the target's power after the hit. `match.game_over.reason` is `rounds`, `forfeit`, `concede`, `leave`, `disconnect`, or `timeout`. `winnerSeat` and `winnerName` are null on a draw. `outcome` is `a`, `b`, or `draw`. `nameA` and `nameB` are the two guest names.
+After every input the server sends `match.v3.clock` (no `seq`, not in the resume log):
 
-Every seat view (`match.started`, `match.state`, `match.prompt`, and the resume snapshot) includes `yourName` and `opponentName`. `match.started.seats.a.name` and `seats.b.name` are the same strings.
+```json
+{ "seatToAct": 0, "seconds": 25, "deadline": "2026-12-17T12:00:25.0000000+00:00", "actionIndex": 15 }
+```
+
+`seatToAct` is `-1` when no clock is running, for example while the AI is thinking. `deadline` is server time; count down from `seconds` locally rather than trusting the device clock.
+
+### Against the AI
+
+`queue.join` with `{ "mode": "ai" }` starts a match at once against the server's random AI (`MythicRandomAI`): it plays a random legal, affordable card and random legal picks. You are seat `a`. The AI waits `aiThinkMilliseconds` (default 900) before each input so the client can show the previous one. It has no clock and never disconnects. `match.rematch` after an AI match starts a new one at once, because the AI always accepts. AI matches do not change Elo.
+
+### End
+
+When the engine ends the match, or a player quits or runs out of disconnect grace, both seats get `match.game_over`:
+
+```json
+{ "outcome": "a", "winnerSeat": "a", "winnerName": "Aria", "reason": "rounds", "gloryA": 5, "gloryB": 3, "nameA": "Aria", "nameB": "Random AI" }
+```
+
+`outcome` is `a`, `b`, or `draw`. `reason` is `rounds` (the engine finished it), `concede`, `leave`, `forfeit`, or `disconnect`. `gloryA` and `gloryB` are round wins.
+
+Other match-log events keep their v2 names: `match.opponent_disconnected` and `match.opponent_reconnected`.
 
 ## Rematch
 
@@ -370,7 +287,7 @@ After `match.game_over` the server frees both seats immediately, so `queue.join`
 { "matchId": "…", "seat": "a", "playerId": "…", "displayName": "Aria", "name": "Aria", "expiresAt": "2026-12-07T16:40:00.0000000+00:00" }
 ```
 
-When the second player also sends `match.rematch` before `expiresAt`, the server deals a new match: new `matchId`, new seed, same two players and the same mode. The second result is `{ "accepted": true, "waiting": false, "matched": true, "matchId", "previousMatchId" }`. Both then receive `queue.matched` or `room.started` with `rematch: true` and `previousMatchId`, then a normal `match.started`.
+When the second player also sends `match.rematch` before `expiresAt`, the server deals a new match: new `matchId`, new seed, same two players and the same mode. The second result is `{ "accepted": true, "waiting": false, "matched": true, "matchId", "previousMatchId" }`. Both then receive `queue.matched` or `room.started` with `rematch: true` and `previousMatchId`, then a normal `match.v3.started` and `match.v3.state`. Each player keeps the faction from their last `queue.join`, `room.create` or `room.join`.
 
 If the other player sends `match.leave` or `match.concede`, queues, or disconnects during the window, both sockets receive `match.rematch_declined` (no `seq`):
 
@@ -392,7 +309,7 @@ A later `match.rematch` is `WRONG_PHASE`. These three events are not part of the
 
 `match.leave` and `match.concede` during a live match end it at once. The quitter loses. `match.game_over.reason` is `leave` or `concede`, and `winnerSeat` is the other seat. Both seats are free as soon as that event is produced, so either player can `queue.join` or `match.rematch` without waiting for the other. `match.forfeit` is the same shape with reason `forfeit`.
 
-One card per seat per round. After both seats have acted the server advances the round itself. Passing spends the card. If the turn timer fires, the server mulligans an empty selection, passes a ready prompt, takes the first legal target, finishes when that is legal, or forfeits when nothing is legal. `turnTimeoutSeconds` and `mulliganTimeoutSeconds` of 0 disable those clocks.
+The play clock is in [Play clock](#play-clock). `turnTimeoutSeconds` of 0 disables it.
 
 ## Reconnect and resume
 
@@ -406,15 +323,18 @@ Leaving the queue is immediate. Friend rooms that have not started are left imme
 {
   "matchId": "…",
   "yourSeat": "a",
+  "seatIndex": 0,
   "currentSeq": 40,
-  "snapshot": { },
+  "info": { },
+  "state": { },
+  "clock": { "seatToAct": 1, "seconds": 25, "deadline": "…", "actionIndex": 17 },
   "events": [
-    { "v": 1, "kind": "event", "type": "match.card_played", "seq": 13, "matchId": "…", "payload": { } }
+    { "v": 1, "kind": "event", "type": "match.v3.resolved", "seq": 13, "matchId": "…", "payload": { } }
   ]
 }
 ```
 
-`events` are this seat's projection of every log entry with `seq > afterSeq`. `snapshot` is the current private view. Apply the snapshot, then the events, deduping by `seq`. If it is your prompt, a `match.prompt` may also arrive on the socket with `seq` equal to `currentSeq`. That nudge is not a new log line.
+`info` is the `match.v3.started` header. `state` is your current `V3StateView`, and the socket also receives it as a `match.v3.state` event with `seq` equal to `currentSeq`. `events` are your projection of every log entry with `seq > afterSeq`, for catching up on animation; `state` already includes their effect. A socket that reconnects with a token while a match is live also gets `match.v3.state` and `match.v3.clock` straight away.
 
 Welcome's `matchId` tells the client that a resume is required. Until resume, the new socket is subscribed for future events, and anything that happened while the player was away is only in the resume list.
 
@@ -430,16 +350,15 @@ Welcome's `matchId` tells the client that a resume is required. Until resume, th
 
 Native Android and Windows builds send no `Origin` header, so CORS does not affect them. In Development, an empty `Cors:AllowedOrigins` allows any origin so a local browser build can call the guest endpoint. In every other environment an empty list allows no browser origin. List origins comma-separated, or `*` to allow all. A non-empty list also limits which browser origins may open `/ws`. Terminate TLS at a proxy. The process itself speaks HTTP.
 
-## What the Unity client implements
+## What a client needs
 
 - Guest login, then the WebSocket, then `session.ping` → `session.pong`.
-- Queue and friend-room screens from the messages above.
-- A board driven only by `match.started`, `match.state`, `match.prompt`, and the public events.
-- Shield, Fire Immunity, the two halve auras, an armed intercept, Artemis Hunters (`GR20H` with `hunterMasterId`), a burn on a lane, lightning immunity on a lane, and a flood (`floodPlayer` on your row, `floodOpponent` on the other seat's row).
-- When `phase` is `lane`, the player picks engine lane `0` or `1` with `match.lane`. A banished unit leaves the board and the fallen pile. Demigod has no widget.
-- Commands from the local seat only when `awaitingYou` is true. `match.concede`, `match.leave`, `match.forfeit`, and `match.rematch` are the exceptions above.
-- Show `yourName` and `opponentName` from the seat view. After `match.game_over`, offer rematch until `match.rematch_declined` or `match.rematch_timeout`.
-- Reconnect: store the last applied `seq`, open a new socket with the same token, `session.resume` with that `afterSeq`, and dedupe.
+- Queue (`casual`, `ranked`, `ai`) and friend-room screens from the messages above, with an optional faction picker.
+- A board driven only by `match.v3.state` and `match.v3.resolved`. Animate `resolved.events` in order, then adopt `resolved.state`.
+- Inputs from the local seat only when `state.seatToAct` is your seat: `match.v3.choose` when `state.choice` is set, otherwise `match.v3.play` from `state.legalPlays` or `match.v3.pass`. `match.concede`, `match.leave`, `match.forfeit`, and `match.rematch` can be sent any time.
+- A countdown from `match.v3.clock`.
+- Names and factions from `match.v3.started`. After `match.game_over`, offer rematch until `match.rematch_declined` or `match.rematch_timeout`.
+- Reconnect: store the last applied `seq`, open a new socket with the same token, `session.resume` with that `afterSeq`, adopt `state`, and dedupe by `seq`.
 - Show `payload.message` from errors. Do not infer a new board from a rejected command.
 
-The server loads the authored card assets through `Yggdrasil.Catalog` into the same `CardRules` types. Collection, chests, and the meta profile stay on the client until a separate service exists. Message names, error codes, and payload DTOs live in `Yggdrasil.Protocol`. New wire messages are added there, not copied into this server.
+Collection, chests, and the meta profile stay on the client until a separate service exists. Message names, error codes, and payload DTOs live in `Yggdrasil.Protocol`. `match.v3.started`, `match.v3.clock`, and the v3 resume result are defined in this server (`src/Godwoven.Server/Matches/V3Wire.cs`) until they move there.

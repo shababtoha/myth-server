@@ -3,16 +3,19 @@ using Yggdrasil.Protocol;
 
 var url = "http://localhost:8080";
 var mode = "casual";
+string? faction = null;
 for (var i = 0; i < args.Length; i++)
 {
     if (args[i] == "--url" && i + 1 < args.Length) url = args[++i];
     else if (args[i] == "--mode" && i + 1 < args.Length) mode = args[++i];
+    else if (args[i] == "--faction" && i + 1 < args.Length) faction = args[++i];
     else if (args[i] is "-h" or "--help")
     {
         Console.WriteLine("""
-            godwoven --url http://localhost:8080 --mode casual|ranked|friend|session
+            godwoven --url http://localhost:8080 --mode casual|ranked|friend|session|ai [--faction GREEK|NORSE|ROMAN]
 
             casual, ranked, and friend open two guest sockets and play until the match ends.
+            ai opens one guest socket and plays the server's random AI.
             session uses the names Aria and Bryn, plays one match, rematches once, then Bryn quits
             and both queue again.
             """);
@@ -39,9 +42,16 @@ await seatA.ConnectAsync(new Uri(wsBase + "/ws?access_token=" + Uri.EscapeDataSt
 await seatB.ConnectAsync(new Uri(wsBase + "/ws?access_token=" + Uri.EscapeDataString(right.AccessToken)), cts.Token);
 Console.WriteLine($"Connected {left.DisplayName} and {right.DisplayName} to {httpBase}.");
 
-if (string.Equals(mode, "friend", StringComparison.OrdinalIgnoreCase))
+var vsAi = string.Equals(mode, "ai", StringComparison.OrdinalIgnoreCase);
+if (vsAi)
 {
-    var created = await seatA.CommandAsync(Msg.RoomCreate, new EmptyPayload(), cts.Token);
+    var queued = await seatA.SendCommandAsync(Commands.WithFaction(Msg.QueueJoin, faction, "ai"), cts.Token);
+    if (queued.Kind == "error") throw new InvalidOperationException(queued.ReadPayload<ErrorPayload>()?.Message);
+    Console.WriteLine($"Playing the random AI. Match {queued.ReadPayload<QueueResult>()?.MatchId}.");
+}
+else if (string.Equals(mode, "friend", StringComparison.OrdinalIgnoreCase))
+{
+    var created = await seatA.SendCommandAsync(Commands.WithFaction(Msg.RoomCreate, faction), cts.Token);
     var code = created.ReadPayload<RoomState>()?.Code ?? throw new InvalidOperationException("Room create returned no code.");
     Console.WriteLine($"Friend room {code}.");
     var joined = await seatB.CommandAsync(Msg.RoomJoin, new RoomJoinPayload { Code = code }, cts.Token);
@@ -60,7 +70,7 @@ else
 }
 
 var playA = ScriptedSeat.PlayUntilOver(seatA, cts.Token);
-var playB = ScriptedSeat.PlayUntilOver(seatB, cts.Token);
+var playB = vsAi ? Task.CompletedTask : ScriptedSeat.PlayUntilOver(seatB, cts.Token);
 await Task.WhenAll(playA, playB);
 var over = seatA.History.LastOrDefault(item => item.Type == Msg.GameOver);
 if (over == null)
@@ -69,10 +79,12 @@ if (over == null)
     return 1;
 }
 var firstId = over.MatchId;
-var startedView = seatA.History.First(item => item.Type == Msg.MatchStarted).ReadPayload<MatchStartedPayload>();
-if (startedView?.YourName != "Aria" || startedView.OpponentName != "Bryn")
+var startedView = seatA.History.First(item => item.Type == "match.v3.started");
+var seatNames = startedView.Payload?.GetProperty("seats").EnumerateArray().Select(seat => seat.GetProperty("name").GetString()).ToArray() ?? Array.Empty<string?>();
+var expectedOpponent = vsAi ? "Random AI" : "Bryn";
+if (!seatNames.Contains("Aria") || !seatNames.Contains(expectedOpponent))
 {
-    Console.Error.WriteLine("match.started did not carry yourName and opponentName.");
+    Console.Error.WriteLine("match.v3.started did not name both seats.");
     return 1;
 }
 var finished = over.ReadPayload<GameOverPayload>();
@@ -130,4 +142,21 @@ static async Task<Envelope> WaitFor(GodwovenClient client, Func<Envelope, bool> 
         await Task.Delay(50, cancellationToken);
     }
     throw new TimeoutException("Did not observe the expected event.");
+}
+
+static class Commands
+{
+    public static Envelope WithFaction(string type, string? faction, string? mode = null)
+    {
+        var body = new Dictionary<string, string>();
+        if (faction != null) body["faction"] = faction;
+        if (mode != null) body["mode"] = mode;
+        return new Envelope
+        {
+            Kind = Kind.Command,
+            Type = type,
+            Id = Guid.NewGuid().ToString("N"),
+            Payload = System.Text.Json.JsonSerializer.SerializeToElement(body)
+        };
+    }
 }

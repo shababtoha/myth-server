@@ -1,5 +1,4 @@
 using Godwoven.Persistence;
-using Yggdrasil.Catalog;
 using Yggdrasil.Protocol;
 using Codec = Yggdrasil.Protocol.Protocol;
 using Godwoven.Server;
@@ -101,11 +100,8 @@ if (args.Contains("--migrate"))
 if (trustProxy) app.UseForwardedHeaders();
 if (signingKey == AuthOptions.DevSigningKey)
     app.Logger.LogWarning("Auth:SigningKey is the development key. Set Auth__SigningKey before this process is reachable beyond your machine.");
-var battle = BattleLibrary.Current;
-app.Logger.LogInformation("Battle catalog {Catalog}: {Factions} factions, {Cards} cards, {Omitted} omitted.",
-    BattleLibrary.Id, battle.Factions.Count, battle.Factions.Sum(faction => faction.Deck.Count), battle.Omitted.Count);
-foreach (var omitted in battle.Omitted)
-    app.Logger.LogInformation("Battle catalog omitted {CardId} {Name}: {Reason}", omitted.CardId, omitted.Name, omitted.Reason);
+app.Logger.LogInformation("Match engine {Catalog}: {Cards} cards across {Factions}.",
+    MatchActor.CatalogId, Yggdrasil.Rules.Mythic.MythicCatalog.All.Count, string.Join(", ", Yggdrasil.Rules.Mythic.MythicDecks.Factions));
 
 app.UseCors();
 app.UseRateLimiter();

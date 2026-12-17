@@ -1,99 +1,60 @@
+using System.Text.Json;
 using Yggdrasil.Protocol;
 
 namespace Godwoven.Client;
 
 /// <summary>
-/// A deterministic seat for the battle catalog. It mulligans nothing, plays the cheapest legal
-/// card, answers target and resurrect prompts, and otherwise passes.
+/// A deterministic v3 seat: it answers a pending choice with the fewest picks allowed (at least one
+/// when any is offered), otherwise plays the first legal play, otherwise passes.
 /// </summary>
 public static class PlayPolicy
 {
-    public static Envelope? Choose(MatchView? view)
+    public static Envelope? Choose(V3StateView? state)
     {
-        if (view == null || !view.AwaitingYou) return null;
-        var phase = view.Phase ?? "";
-        switch (phase)
+        if (state == null || state.Over || state.SeatToAct != state.YourSeat) return null;
+        if (state.Choice is { } choice && choice.Seat == state.YourSeat)
         {
-            case "mulligan":
-                return Envelope.Command(Msg.MatchMulligan, new MulliganPayload { CardIds = Array.Empty<string>() });
-            case "target":
-            case "banish":
-                var target = FirstTarget(view);
-                if (target != 0) return Envelope.Command(Msg.MatchTarget, new TargetPayload { UnitId = target });
-                if (view.CanFinish) return Envelope.Command(Msg.MatchFinish, new EmptyPayload());
-                break;
-            case "move":
-                return Envelope.Command(Msg.MatchMove, new MovePayload { Retreat = false });
-            case "death":
-                return Envelope.Command(Msg.MatchSkip, new EmptyPayload());
-            case "forecast":
-                return Envelope.Command(Msg.MatchForecast, new ForecastPayload { Index = 0, Bottom = false });
-            case "discard":
-                return Envelope.Command(Msg.MatchDiscard, new DiscardPayload { Index = 0 });
-            case "lane":
-                return Envelope.Command(Msg.MatchLane, new LanePayload { EngineLane = 0 });
-            case "resurrect":
-                var revived = FirstTarget(view);
-                if (revived != 0)
-                    return Envelope.Command(Msg.MatchResurrect, new ResurrectPayload { UnitId = revived, Lane = "offense", Index = 0 });
-                break;
-            case "ready":
-                var play = ChoosePlay(view);
-                if (play != null) return play;
-                if (view.CanPass) return Envelope.Command(Msg.MatchPass, new EmptyPayload());
-                break;
+            var options = choice.Options ?? Array.Empty<int>();
+            var count = choice.Min > 0 ? choice.Min : choice.Max > 0 && options.Length > 0 ? 1 : 0;
+            count = Math.Min(count, options.Length);
+            return Envelope.Command(Msg.V3Choose, new V3ChoosePayload { Picks = options.Take(count).ToArray() });
         }
-        if (view.CanFinish) return Envelope.Command(Msg.MatchFinish, new EmptyPayload());
-        if (view.CanPass) return Envelope.Command(Msg.MatchPass, new EmptyPayload());
-        return null;
+        if (state.LegalPlays is { Length: > 0 } plays)
+        {
+            var play = plays[0];
+            return Envelope.Command(Msg.V3Play, new V3PlayPayload { CardInstanceId = play.CardInstanceId, Lane = play.Lane, Stance = play.Stance });
+        }
+        return Envelope.Command(Msg.V3Pass, new EmptyPayload());
     }
 
-    static Envelope? ChoosePlay(MatchView view)
+    /// <summary>The seat's state carried by a match.v3.state or match.v3.resolved event, or null.</summary>
+    public static V3StateView? StateOf(Envelope envelope)
     {
-        if (view.YourHand == null || view.YourHand.Length == 0) return null;
-        HandCard? offense = null;
-        HandCard? defense = null;
-        var offenseCost = int.MaxValue;
-        var defenseCost = int.MaxValue;
-        foreach (var card in view.YourHand)
-        {
-            if (card.OffenseLegal && card.Energy < offenseCost)
-            {
-                offense = card;
-                offenseCost = card.Energy;
-            }
-            if (card.DefenseLegal && card.Energy < defenseCost)
-            {
-                defense = card;
-                defenseCost = card.Energy;
-            }
-        }
-        if (offense?.CardId != null) return Play(offense.CardId, "offense");
-        if (defense?.CardId != null) return Play(defense.CardId, "defense");
+        if (envelope.Type == Msg.V3State) return envelope.ReadPayload<V3StateView>();
+        if (envelope.Type == Msg.V3Resolved) return envelope.ReadPayload<V3ResolvedPayload>()?.State;
         return null;
     }
-
-    static Envelope Play(string cardId, string lane) =>
-        Envelope.Command(Msg.MatchPlay, new PlayPayload { CardId = cardId, Lane = lane, Index = 0 });
-
-    static int FirstTarget(MatchView view) =>
-        view.LegalTargets is { Length: > 0 } targets ? targets[0] : 0;
 }
 
 public static class ScriptedSeat
 {
     public static async Task PlayUntilOver(GodwovenClient client, CancellationToken cancellationToken, TimeSpan? commandTimeout = null)
     {
+        // A choice can follow a choice without any new event, so the key includes the open choice.
+        string? acted = null;
         await foreach (var envelope in client.Events.ReadAllAsync(cancellationToken))
         {
             if (envelope.Type == Msg.GameOver) return;
-            if (envelope.Type != Msg.MatchPrompt) continue;
-            var view = envelope.ReadPayload<MatchView>();
-            var choice = PlayPolicy.Choose(view);
+            var state = PlayPolicy.StateOf(envelope);
+            if (state == null) continue;
+            var key = state.EventCount + "|" + (state.Choice == null ? "" : state.Choice.SourceUnitId + ":" + state.Choice.Prompt + ":" + string.Join(",", state.Choice.Options ?? Array.Empty<int>()));
+            if (key == acted) continue;
+            var choice = PlayPolicy.Choose(state);
             if (choice == null) continue;
+            acted = key;
             var result = await client.SendCommandAsync(choice, cancellationToken, commandTimeout);
-            if (result.Kind == "error" && view?.CanPass == true)
-                await client.CommandAsync(Msg.MatchPass, new EmptyPayload(), cancellationToken, commandTimeout);
+            if (result.Kind == "error" && choice.Type != Msg.V3Pass && state.Choice == null)
+                await client.CommandAsync(Msg.V3Pass, new EmptyPayload(), cancellationToken, commandTimeout);
         }
     }
 }

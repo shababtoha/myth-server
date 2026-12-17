@@ -25,7 +25,7 @@ Postgres (when ConnectionStrings:Godwoven is set)
 | `external/yggdrasil` | `Yggdrasil.Rules`, `Yggdrasil.Protocol`, and `Yggdrasil.Catalog`. No ASP.NET and no UnityEngine. |
 | `src/Godwoven.Persistence` | EF Core model, migrations, and the match journal. No rules engine and no ASP.NET. |
 | `src/Godwoven.Server` | Host, auth, stores, matchmaking, rooms, actors, and the gateway. |
-| `src/Godwoven.Client` | WebSocket client plus a scripted seat for the battle catalog. |
+| `src/Godwoven.Client` | WebSocket client plus a scripted v3 seat for tests and the CLI. |
 | `tools/Godwoven.Cli` | Two local guests that play a match. |
 | `tests/Godwoven.Server.Tests` | Unit tests and in-process WebSocket matches. |
 
@@ -33,7 +33,7 @@ Postgres (when ConnectionStrings:Godwoven is set)
 
 The rules, the wire DTOs, and the battle-card loader live in the [Yggdrasil](https://github.com/shababtoha/yggdrasil) submodule at `external/yggdrasil` (`Yggdrasil.Rules`, `Yggdrasil.Protocol`, `Yggdrasil.Catalog`, netstandard2.1, no UnityEngine). The server references those three projects. `Godwoven.Persistence` does not reference them. CI checks the submodule out with `submodules: recursive`. The submodule is pinned to yggdrasil `237311fededc88637ce386a2288a8537d17de3c7` on `main` (updated Greek abilities: lane choice, shield, burns, hunters, banish, and the deploy-interaction fixes). The submodule URL is public `https://github.com/shababtoha/yggdrasil.git`. It moves to tag `v0.1.0` once that tag exists.
 
-`GodwovenRulesSession` is the only server type that calls `BoardState`. The match actor depends on the snapshot and the fact list, not on engine fields. `Yggdrasil.Catalog.BattleLibrary` reads `external/yggdrasil/Yggdrasil/Content~` and builds one `CardRules` list per faction. Each match gives the two seats two of those factions, with an opening hand of 10. Grain Farmer, King Agamemnon, Loki, and Legionary stay out. A card whose `CreateRules()` throws is omitted and logged. The meta systems (collection, chests) stay client-side, so this server does not reference `Yggdrasil.Meta`.
+`MatchActor` owns one `Yggdrasil.Rules.Mythic.MythicMatch` (the v0.3 engine) and is the only server type that calls it. Each seat gets the starter deck and default Gods of the faction it asked for, or a random faction. Every input goes through `MythicMatch.Apply`, and `MythicProtocol` renders the per-seat `match.v3.resolved` and `match.v3.state`. The journal stores the setup (seed, decks, Gods) and every input, so `MythicMatch.Replay` can rebuild any archived match. An AI seat is driven by `MythicRandomAI` from the same actor loop. The meta systems (collection, chests) stay client-side, so this server does not reference `Yggdrasil.Meta`.
 
 Seats: engine "player" is protocol seat `a`, engine "opponent" is seat `b`. The actor calls `BeginOpponentTurn` only inside the rules session, before it builds a snapshot, so a view already shows the seat that may act.
 
@@ -67,7 +67,7 @@ The actor calls `IMatchJournal.Append`, which only enqueues. A background loop i
 
 ## Configuration
 
-`appsettings.json` and the `Auth` and `Server` sections bind to `AuthOptions` and `ServerOptions`. Environment variables use `__`, for example `Server__TurnTimeoutSeconds` and `Auth__SigningKey`. A turn or mulligan timeout of 0 disables that clock. The disconnect grace of 0 forfeits immediately.
+`appsettings.json` and the `Auth` and `Server` sections bind to `AuthOptions` and `ServerOptions`. Environment variables use `__`, for example `Server__TurnTimeoutSeconds` and `Auth__SigningKey`. A turn timeout of 0 disables the play clock. The disconnect grace of 0 forfeits immediately.
 
 ## Scaling
 
