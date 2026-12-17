@@ -23,7 +23,9 @@ LOG_LEVEL=Information
 GODWOVEN_PORT=8080
 ```
 
-`CORS_ALLOWED_ORIGINS` is optional. Native Android and Windows clients do not send an Origin header. Set it only if a browser client should call the HTTP API, as a comma-separated list such as `https://play.example.com`.
+`CORS_ALLOWED_ORIGINS` is optional. Native Android and Windows clients do not send an Origin header. Set it only if a browser client should call the HTTP API, as a comma-separated list such as `https://play.example.com`. Empty means no browser origin in Production.
+
+`METRICS_TOKEN` is optional. Set it when a scraper outside the container reads `/metrics`, and send it as `Authorization: Bearer <token>`. Empty means `/metrics` answers only loopback callers, which with `TrustProxy` on excludes everyone who comes through the proxy.
 
 The process reads configuration from the environment:
 
@@ -31,7 +33,11 @@ The process reads configuration from the environment:
 | --- | --- | --- |
 | `ConnectionStrings__Godwoven` | yes | Postgres connection string. Compose fills it from `POSTGRES_*`. |
 | `Auth__SigningKey` | yes | HMAC key for guest JWTs. At least 32 bytes. The development key is rejected and the process exits before it listens. |
-| `Cors__AllowedOrigins` | no | Comma-separated browser origins. Empty allows any origin. |
+| `Cors__AllowedOrigins` | no | Comma-separated browser origins, or `*`. Empty allows none outside Development. |
+| `Server__MetricsToken` | no | Bearer token for `/metrics`. Empty serves `/metrics` to loopback callers only. |
+| `Server__GuestAuthPerMinute` | no | Guest logins per client address per minute. Default 20. `0` turns the limit off. Behind a proxy this needs `TrustProxy`, or every player shares the proxy's address. |
+| `Server__OutboundQueueLimit` | no | Envelopes that may wait for one socket before the server drops it. Default 512. |
+| `Auth__DeviceTokenLifetimeDays` | no | How long a returning-guest device token lasts. Default 365. Rotating `Auth__SigningKey` invalidates every device token, so every guest gets a new account. |
 | `Server__PublicBaseUrl` | no | Public `https` origin. `GET /` then includes `websocketUrl` (`wss://…/ws` when the origin is `https`). |
 | `Server__TrustProxy` | compose sets `true` | Trust `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` from the reverse proxy. |
 | `Logging__LogLevel__Default` | no | `Information` by default. `Debug` is noisier. |

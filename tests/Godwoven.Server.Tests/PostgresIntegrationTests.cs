@@ -556,6 +556,7 @@ public sealed class PostgresHost : WebApplicationFactory<Program>
         Set(builder, "Server:RateLimitBurst", "200");
         Set(builder, "Server:ShutdownDrainSeconds", "0");
         Set(builder, "Server:MaxMessageBytes", "16384");
+        Set(builder, "Server:GuestAuthPerMinute", "0");
     }
 
     void Set(IWebHostBuilder builder, string key, string? value)

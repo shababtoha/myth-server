@@ -21,6 +21,7 @@ public sealed class ServerMetrics
     long _queueCount;
     long _commandsAccepted;
     long _commandsRejected;
+    long _outboundOverflows;
 
     public ServerMetrics()
     {
@@ -76,6 +77,8 @@ public sealed class ServerMetrics
         _rejected.Add(1, new KeyValuePair<string, object?>("code", code));
     }
 
+    public void OutboundOverflowed() => Interlocked.Increment(ref _outboundOverflows);
+
     public string Prometheus()
     {
         return string.Join('\n',
@@ -94,6 +97,9 @@ public sealed class ServerMetrics
             "# HELP godwoven_commands_rejected Commands the server rejected.",
             "# TYPE godwoven_commands_rejected counter",
             $"godwoven_commands_rejected {Interlocked.Read(ref _commandsRejected)}",
+            "# HELP godwoven_outbound_overflows Sockets dropped because too many envelopes were waiting to be sent.",
+            "# TYPE godwoven_outbound_overflows counter",
+            $"godwoven_outbound_overflows {Interlocked.Read(ref _outboundOverflows)}",
             "");
     }
 }

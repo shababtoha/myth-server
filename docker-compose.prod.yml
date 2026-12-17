@@ -36,6 +36,7 @@ services:
       Auth__Audience: ${AUTH_AUDIENCE:-godwoven-client}
       ConnectionStrings__Godwoven: Host=postgres;Port=5432;Database=${POSTGRES_DB:-godwoven};Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD}
       Cors__AllowedOrigins: ${CORS_ALLOWED_ORIGINS:-}
+      Server__MetricsToken: ${METRICS_TOKEN:-}
       Server__PublicBaseUrl: ${PUBLIC_BASE_URL:-}
       Server__TrustProxy: "true"
       Logging__LogLevel__Default: ${LOG_LEVEL:-Information}

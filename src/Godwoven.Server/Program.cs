@@ -55,12 +55,15 @@ if (trustProxy)
 }
 var allowedOrigins = (builder.Configuration["Cors:AllowedOrigins"] ?? "")
     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+var anyOrigin = allowedOrigins.Contains("*") || (allowedOrigins.Length == 0 && builder.Environment.IsDevelopment());
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
 {
-    policy.AllowAnyHeader().AllowAnyMethod();
-    if (allowedOrigins.Length == 0) policy.AllowAnyOrigin();
-    else policy.WithOrigins(allowedOrigins);
+    // Native Android and Windows builds send no Origin header, so CORS only matters for browser clients.
+    policy.WithMethods("GET", "POST").WithHeaders("Content-Type", "Authorization");
+    if (anyOrigin) policy.AllowAnyOrigin();
+    else if (allowedOrigins.Length > 0) policy.WithOrigins(allowedOrigins);
 }));
+builder.Services.AddGuestAuthRateLimit();
 
 var app = builder.Build();
 var auth = app.Services.GetRequiredService<IOptions<AuthOptions>>().Value;
@@ -105,7 +108,11 @@ foreach (var omitted in battle.Omitted)
     app.Logger.LogInformation("Battle catalog omitted {CardId} {Name}: {Reason}", omitted.CardId, omitted.Name, omitted.Reason);
 
 app.UseCors();
-app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
+app.UseRateLimiter();
+var socketOptions = new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) };
+if (!anyOrigin)
+    foreach (var origin in allowedOrigins) socketOptions.AllowedOrigins.Add(origin);
+app.UseWebSockets(socketOptions);
 
 app.MapGet("/", (IOptions<ServerOptions> serverOptions) =>
 {
@@ -133,30 +140,15 @@ app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 app.MapGet("/ready", (ServerMetrics metrics) => metrics.Draining
     ? Results.Json(new { status = "draining" }, statusCode: StatusCodes.Status503ServiceUnavailable)
     : Results.Ok(new { status = "ready" }));
-app.MapGet("/metrics", (ServerMetrics metrics) => Results.Text(metrics.Prometheus(), "text/plain; version=0.0.4"));
-app.MapPost("/v1/auth/guest", async (GuestBody body, ITokenService tokens, IPlayerRepository players, IClock clock, IOptions<AuthOptions> options, CancellationToken cancellationToken) =>
-{
-    if (!DisplayNames.TryNormalize(body.DisplayName, out var name, out var nameError))
-        return Results.Json(new ErrorPayload { Code = Err.DisplayName, Message = nameError }, ProtocolJsonContext.Default.ErrorPayload, statusCode: StatusCodes.Status400BadRequest);
-    var id = Guid.NewGuid().ToString("N");
-    await players.GetOrCreateAsync(new TokenIdentity(id, name), cancellationToken);
-    var token = tokens.Issue(id, name);
-    var hours = Math.Clamp(options.Value.TokenLifetimeHours, 1, 24 * 30);
-    return Results.Json(new GuestAuthResponse
-    {
-        AccessToken = token,
-        PlayerId = id,
-        DisplayName = name,
-        ExpiresAt = clock.UtcNow.AddHours(hours).ToString("O")
-    }, ProtocolJsonContext.Default.GuestAuthResponse);
-});
+app.MapGet("/metrics", (HttpContext context, ServerMetrics metrics, IOptions<ServerOptions> serverOptions) =>
+    MetricsAccess.Check(context, serverOptions.Value.MetricsToken) ?? Results.Text(metrics.Prometheus(), "text/plain; version=0.0.4"));
+app.MapPost("/v1/auth/guest", GuestAuth.LoginAsync).RequireRateLimiting(GuestAuth.RateLimitPolicy);
 app.Map("/ws", (HttpContext context, GameGateway gateway) => gateway.HandleAsync(context));
 
 app.Run();
 
 public partial class Program { }
 
-public sealed record GuestBody(string? DisplayName);
 
 public sealed class MatchmakingPump : BackgroundService
 {
