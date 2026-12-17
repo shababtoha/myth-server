@@ -23,7 +23,11 @@ public class GodwovenApp : WebApplicationFactory<Program>
         builder.UseSetting("Server:RateLimitPerSecond", "100");
         builder.UseSetting("Server:RateLimitBurst", "200");
         builder.UseSetting("Server:ShutdownDrainSeconds", "0");
+        builder.UseSetting("Server:GuestAuthPerMinute", "0");
+        builder.UseSetting("Server:MetricsToken", MetricsToken);
     }
+
+    public const string MetricsToken = "test-metrics-token";
 }
 
 public class SocketMatchTests : IClassFixture<GodwovenApp>
@@ -38,7 +42,11 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
         var http = _app.CreateClient();
         var health = await http.GetAsync("/health");
         var ready = await http.GetAsync("/ready");
-        var metrics = await http.GetStringAsync("/metrics");
+        using var metricsRequest = new HttpRequestMessage(HttpMethod.Get, "/metrics");
+        metricsRequest.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", GodwovenApp.MetricsToken);
+        using var metricsResponse = await http.SendAsync(metricsRequest);
+        Assert.True(metricsResponse.IsSuccessStatusCode);
+        var metrics = await metricsResponse.Content.ReadAsStringAsync();
         Assert.True(health.IsSuccessStatusCode);
         Assert.True(ready.IsSuccessStatusCode);
         Assert.Contains("godwoven_connections", metrics);

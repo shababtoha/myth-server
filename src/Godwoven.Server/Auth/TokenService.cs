@@ -10,7 +10,15 @@ public interface ITokenService
 {
     string Issue(string playerId, string displayName);
     TokenIdentity? Validate(string token);
+
+    /// <summary>Issues a long-lived device token. It cannot open a socket; it only proves the player id to <c>POST /v1/auth/guest</c>.</summary>
+    DeviceToken IssueDevice(string playerId);
+
+    /// <summary>Returns the player id inside a valid device token, or null.</summary>
+    string? ValidateDevice(string token);
 }
+
+public sealed record DeviceToken(string Token, DateTimeOffset ExpiresAt);
 
 public sealed record TokenIdentity(string PlayerId, string DisplayName);
 
@@ -24,6 +32,9 @@ public sealed class HmacTokenService : ITokenService
     readonly IClock _clock;
     readonly SigningCredentials _credentials;
     readonly TokenValidationParameters _validation;
+    readonly TokenValidationParameters _deviceValidation;
+    const string DeviceType = "device";
+    const string KindClaim = "gw_kind";
 
     public HmacTokenService(IOptions<AuthOptions> options, IClock clock)
     {
@@ -44,6 +55,10 @@ public sealed class HmacTokenService : ITokenService
             ValidateLifetime = true,
             ClockSkew = TimeSpan.FromMinutes(1)
         };
+        _deviceValidation = _validation.Clone();
+        _deviceValidation.ValidAudience = _options.DeviceAudience;
+        if (string.Equals(_options.DeviceAudience, _options.Audience, StringComparison.Ordinal))
+            throw new InvalidOperationException("Auth:DeviceAudience must differ from Auth:Audience so a device token cannot open a socket.");
     }
 
     public string Issue(string playerId, string displayName)
@@ -61,6 +76,43 @@ public sealed class HmacTokenService : ITokenService
             expires: now.AddHours(Math.Clamp(_options.TokenLifetimeHours, 1, 24 * 30)).UtcDateTime,
             signingCredentials: _credentials);
         return new JwtSecurityTokenHandler().WriteToken(token);
+    }
+
+    public DeviceToken IssueDevice(string playerId)
+    {
+        var now = _clock.UtcNow;
+        var expires = now.AddDays(Math.Clamp(_options.DeviceTokenLifetimeDays, 1, 365 * 5));
+        var token = new JwtSecurityToken(
+            issuer: _options.Issuer,
+            audience: _options.DeviceAudience,
+            claims: new[]
+            {
+                new Claim(JwtRegisteredClaimNames.Sub, playerId),
+                new Claim(KindClaim, DeviceType),
+                new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N"))
+            },
+            notBefore: now.UtcDateTime,
+            expires: expires.UtcDateTime,
+            signingCredentials: _credentials);
+        return new DeviceToken(new JwtSecurityTokenHandler().WriteToken(token), expires);
+    }
+
+    public string? ValidateDevice(string token)
+    {
+        if (string.IsNullOrWhiteSpace(token)) return null;
+        try
+        {
+            var principal = new JwtSecurityTokenHandler().ValidateToken(token, _deviceValidation, out _);
+            var type = principal.FindFirst(KindClaim)?.Value;
+            if (type != DeviceType) return null;
+            var id = principal.FindFirst(JwtRegisteredClaimNames.Sub)?.Value
+                     ?? principal.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            return string.IsNullOrWhiteSpace(id) ? null : id;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 
     public TokenIdentity? Validate(string token)

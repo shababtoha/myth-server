@@ -103,14 +103,24 @@ public sealed class GameGateway
         using var socket = await context.WebSockets.AcceptWebSocketAsync();
         _metrics.ConnectionOpened();
         var connectionId = Guid.NewGuid().ToString("N");
-        var outbound = Channel.CreateUnbounded<Envelope>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
         var playerId = "";
+        var queue = new OutboundQueue(_options.OutboundQueueLimit, () =>
+        {
+            _metrics.OutboundOverflowed();
+            _logger.LogWarning("Connection {ConnectionId} for player {PlayerId} fell {Limit} envelopes behind and was dropped", connectionId, playerId, _options.OutboundQueueLimit);
+            // The writer may be a match actor. Abort the socket off its thread.
+            _ = Task.Run(() =>
+            {
+                try { lifetime.Cancel(); } catch (ObjectDisposedException) { }
+            });
+        });
+        var outbound = queue.Writer;
         try
         {
-            var send = SendLoop(socket, outbound.Reader, lifetime.Token);
-            await ReceiveLoop(socket, outbound.Writer, connectionId, Bearer(context), id => playerId = id, lifetime.Token);
-            outbound.Writer.TryComplete();
+            var send = SendLoop(socket, queue, lifetime.Token);
+            await ReceiveLoop(socket, outbound, connectionId, Bearer(context), id => playerId = id, lifetime.Token);
+            outbound.TryComplete();
             try { await send; } catch (OperationCanceledException) { }
         }
         catch (OperationCanceledException) { }
@@ -118,7 +128,7 @@ public sealed class GameGateway
         finally
         {
             lifetime.Cancel();
-            outbound.Writer.TryComplete();
+            outbound.TryComplete();
             if (!string.IsNullOrEmpty(playerId) && _sessions.Release(playerId, connectionId))
                 await _coordinator.DisconnectedAsync(playerId);
             if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
@@ -302,7 +312,7 @@ public sealed class GameGateway
         }
     }
 
-    static async Task SendLoop(WebSocket socket, ChannelReader<Envelope> outbound, CancellationToken ct)
+    static async Task SendLoop(WebSocket socket, OutboundQueue outbound, CancellationToken ct)
     {
         await foreach (var envelope in outbound.ReadAllAsync(ct))
         {

@@ -64,10 +64,12 @@ Rules:
 | `UNKNOWN_TYPE` | The server does not understand `type`. |
 | `DRAINING` | The process is shutting down and is not accepting new play. |
 | `DISPLAY_NAME` | `POST /v1/auth/guest` rejected the display name. HTTP 400, not a WebSocket error. |
+| `DEVICE_TOKEN` | `POST /v1/auth/guest` rejected the device token. HTTP 401, not a WebSocket error. Clear the stored token and log in with a display name. |
+| `RATE_LIMITED` (HTTP) | `POST /v1/auth/guest` was called too often from one address. HTTP 429 with a `Retry-After` header in seconds. |
 
 ## Connection lifecycle
 
-1. `POST /v1/auth/guest` with `{ "displayName": "Aria" }`. The server trims the name. It must then be 3 to 16 characters and use only letters, digits, spaces, `_`, and `-`. The response is `{ "accessToken", "playerId", "displayName", "expiresAt" }`, and `displayName` is the trimmed name. That name is stored on the new guest row. Names do not have to be unique. Each call mints a new player id. A name that fails the check is HTTP 400 `{ "code": "DISPLAY_NAME", "message": "…" }` and creates no account.
+1. `POST /v1/auth/guest`. See [Guest login and returning players](#guest-login-and-returning-players). Keep `accessToken` for the socket and store `deviceToken` on the device.
 2. Open `GET /ws`. Pass the token in one of two ways:
    - Query: `/ws?access_token=<jwt>`
    - Header: `Authorization: Bearer <jwt>`
@@ -75,8 +77,47 @@ Rules:
 3. When the token arrives on the URL or header, the server sends an unsolicited `session.welcome` event (no `id`).
 4. The client must answer every `session.ping` event with a `session.pong` command whose payload echoes `nonce`. Any inbound command refreshes the server's idle timer. Silence longer than `heartbeatTimeoutSeconds` closes the socket with `session.bye` `{ "reason": "heartbeat" }`.
 5. `session.bye` reasons include `replaced` (a newer socket signed in as the same player), `heartbeat`, `unauthorized`, `hello-timeout`, `bad-message`, and `too-large`. After `bye` the socket closes.
+   A socket that stops reading, so that more than `outboundQueueLimit` (default 512) envelopes wait for it, is closed without a `bye`. Treat any unexpected close the same way: reconnect, then `session.resume` from the last `seq` you applied. The disconnect grace (`disconnectGraceSeconds`) still applies.
 6. Hello must arrive within `helloTimeoutSeconds` (default 5) or the server sends `UNAUTHORIZED` and closes.
 7. A second connection for the same player replaces the first. The old socket gets `session.bye` / `replaced` and does **not** start the disconnect grace. The new socket should `session.resume` if `welcome.matchId` is set.
+
+## Guest login and returning players
+
+`POST /v1/auth/guest`, JSON body, `Content-Type: application/json`.
+
+| Field | When | Meaning |
+| --- | --- | --- |
+| `displayName` | Required on a first login. Optional with `deviceToken`. | Trimmed, then 3 to 16 letters, digits, spaces, `_`, or `-`. Names do not have to be unique. With a device token it renames the player. |
+| `deviceToken` | Send it whenever the device has one. | Proves the device already owns a player id. The server answers with the same `playerId`, rating, and history. |
+
+Response, HTTP 200:
+
+```json
+{
+  "accessToken": "<jwt>",
+  "playerId": "8f0c…",
+  "displayName": "Aria",
+  "expiresAt": "2026-12-18T11:00:00.0000000+00:00",
+  "deviceToken": "<jwt>",
+  "deviceTokenExpiresAt": "2027-12-17T11:00:00.0000000+00:00",
+  "returning": true
+}
+```
+
+- `accessToken` opens `/ws`. It lasts `tokenLifetimeHours` (default 24). Do not store it as the identity.
+- `deviceToken` is the identity. Store it on the device (`PlayerPrefs` is fine; it is not a password and opens no socket). It lasts `deviceTokenLifetimeDays` (default 365). Every login returns a fresh one. Replace the stored copy each time, which keeps an active player from ever expiring.
+- `returning` is `true` when the login used a device token.
+- The first four fields are unchanged, so a client that ignores the new fields keeps working, but it gets a new player id on every login.
+
+Client flow:
+
+1. On launch, if a device token is stored, post `{ "deviceToken": "<stored>", "displayName": "<stored name>" }`. Sending the name as well lets the server recreate the row if a development server lost its memory store.
+2. If there is none, post `{ "displayName": "<what the player typed>" }`.
+3. Save `deviceToken` and `displayName` from the response, then open the socket with `accessToken`.
+4. When `accessToken` is close to `expiresAt`, or the socket answers `UNAUTHORIZED`, repeat step 1 for a new one.
+5. HTTP 401 `DEVICE_TOKEN`: the token is forged, expired, or was signed with a key the server no longer uses. Delete the stored token and go to step 2. The old account cannot be recovered.
+6. HTTP 400 `DISPLAY_NAME`: show the message and ask for another name.
+7. HTTP 429 `RATE_LIMITED`: wait `Retry-After` seconds before trying again. The default limit is `guestAuthPerMinute` = 20 logins per client address per minute, which a person never reaches.
 
 `session.welcome` payload:
 
@@ -384,10 +425,10 @@ Welcome's `matchId` tells the client that a resume is required. Until resume, th
 | `GET` | `/` | `{ "service": "godwoven", "protocol": 1, "websocket": "/ws" }` |
 | `GET` | `/health` | `{ "status": "ok" }` |
 | `GET` | `/ready` | `{ "status": "ready" }`, or 503 `{ "status": "draining" }` while shutting down |
-| `GET` | `/metrics` | Prometheus text. Counters also sit on the `Godwoven.Server` meter. |
-| `POST` | `/v1/auth/guest` | `{ "displayName" }` → `{ "accessToken", "playerId", "displayName", "expiresAt" }`. Invalid names are HTTP 400 `{ "code": "DISPLAY_NAME", "message" }`. |
+| `GET` | `/metrics` | Prometheus text. Counters also sit on the `Godwoven.Server` meter. Needs `Authorization: Bearer <Server:MetricsToken>` when that is set. Otherwise only loopback callers get it, and everyone else gets 403. Clients never call it. |
+| `POST` | `/v1/auth/guest` | `{ "displayName", "deviceToken" }` → `{ "accessToken", "playerId", "displayName", "expiresAt", "deviceToken", "deviceTokenExpiresAt", "returning" }`. See [Guest login and returning players](#guest-login-and-returning-players). Rate limited per client address. |
 
-CORS allows any origin so a local Unity editor can call the guest endpoint. Put a real origin list in front of a public deployment. Terminate TLS at a proxy. The process itself speaks HTTP.
+Native Android and Windows builds send no `Origin` header, so CORS does not affect them. In Development, an empty `Cors:AllowedOrigins` allows any origin so a local browser build can call the guest endpoint. In every other environment an empty list allows no browser origin. List origins comma-separated, or `*` to allow all. A non-empty list also limits which browser origins may open `/ws`. Terminate TLS at a proxy. The process itself speaks HTTP.
 
 ## What the Unity client implements
 

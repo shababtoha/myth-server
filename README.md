@@ -6,6 +6,12 @@ The owner's tree for this repo is `E:\Godwoven - Server`. The Unity client is `E
 
 ## Run locally
 
+The rules come from a submodule, so a fresh clone does not build until it is fetched:
+
+```powershell
+git submodule update --init --recursive
+```
+
 Requires the .NET 8 SDK and Docker Desktop. Postgres stores guest accounts, ratings, and finished-match history. Live boards stay in the match process.
 
 Windows, from `E:\Godwoven - Server`:
@@ -112,7 +118,7 @@ GitHub Actions runs the test suite, the image build, and the compose end-to-end 
 | `Server:MatchRetentionSeconds` | 600 | How long a finished match can still be resumed. |
 | `Server:ShutdownDrainSeconds` | 8 | How long `/ready` stays failing while sockets close. |
 
-`GET /health`, `GET /ready`, and `GET /metrics` are the process probes. `POST /v1/auth/guest` with `{ "displayName": "Aria" }` returns a guest token.
+`GET /health`, `GET /ready`, and `GET /metrics` are the process probes. `POST /v1/auth/guest` with `{ "displayName": "Aria" }` returns a guest token and a device token. Post the device token next time to come back as the same player. `/metrics` needs `Server__MetricsToken` as a bearer token, or a loopback caller.
 
 ## Rules
 

@@ -53,11 +53,11 @@ The actor calls `IMatchJournal.Append`, which only enqueues. A background loop i
 
 ## Auth
 
-`ITokenService` issues and validates HMAC JWTs (`sub`, `name`, issuer `godwoven`, audience `godwoven-client`). `POST /v1/auth/guest` creates a player id. The signing key comes from `Auth:SigningKey` or `Auth__SigningKey` and must be at least 32 bytes. `appsettings.Development.json` carries a dev key so a local `dotnet run` works. The process logs a warning when that dev key is in use. A real identity provider replaces `HmacTokenService` without touching matches.
+`ITokenService` issues and validates HMAC JWTs (`sub`, `name`, issuer `godwoven`, audience `godwoven-client`). `POST /v1/auth/guest` creates a player id, or with a device token returns the existing one. Device tokens are JWTs on the same key with a separate audience (`godwoven-device`), so one cannot open a socket and an access token cannot act as one. Nothing about them is stored, so they work with the in-memory store too. The endpoint is rate limited per client address with the ASP.NET Core rate limiter. `/metrics` needs `Server:MetricsToken` as a bearer token, or a loopback caller when that is empty. The signing key comes from `Auth:SigningKey` or `Auth__SigningKey` and must be at least 32 bytes. `appsettings.Development.json` carries a dev key so a local `dotnet run` works. The process logs a warning when that dev key is in use. A real identity provider replaces `HmacTokenService` without touching matches.
 
 ## Realtime edge
 
-`GameGateway` accepts `/ws`, limits frame size, rate-limits with a token bucket, and requires a token before any other command. One send loop owns the socket. The match actor and the coordinator write to an unbounded channel. Command ids are cached so a retried id does not play a card twice. Heartbeats are `session.ping` events. Any inbound command refreshes the idle clock.
+`GameGateway` accepts `/ws`, limits frame size, rate-limits with a token bucket, and requires a token before any other command. One send loop owns the socket. The match actor and the coordinator write to an `OutboundQueue`. They never wait on it. When more than `outboundQueueLimit` envelopes are waiting, the queue closes and the socket is aborted, so a stalled client cannot grow server memory. The client reconnects and resumes from the match log. Command ids are cached so a retried id does not play a card twice. Heartbeats are `session.ping` events. Any inbound command refreshes the idle clock.
 
 `LiveSessions` remembers which connection is current. A new login closes the old socket with `session.bye` / `replaced`. Only the current connection's disconnect starts match grace. Grace forfeits through the same actor channel as a player forfeit.
 

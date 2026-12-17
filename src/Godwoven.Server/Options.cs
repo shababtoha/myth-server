@@ -7,6 +7,12 @@ public sealed class AuthOptions
     public string SigningKey { get; set; } = "";
     public int TokenLifetimeHours { get; set; } = 24;
 
+    /// <summary>Audience of the long-lived device token that lets a returning guest keep their player id.</summary>
+    public string DeviceAudience { get; set; } = "godwoven-device";
+
+    /// <summary>How long a device token stays valid. Every guest login with a device token issues a fresh one.</summary>
+    public int DeviceTokenLifetimeDays { get; set; } = 365;
+
     public const string DevSigningKey = "dev-only-change-me-please-use-32b-or-more";
 }
 
@@ -27,6 +33,15 @@ public sealed class ServerOptions
     public int RematchWindowSeconds { get; set; } = 60;
     public string PublicBaseUrl { get; set; } = "";
     public bool TrustProxy { get; set; }
+
+    /// <summary>Guest logins each client IP may make per minute. 0 turns the limit off.</summary>
+    public int GuestAuthPerMinute { get; set; } = 20;
+
+    /// <summary>Envelopes that may wait for one socket. A client that falls this far behind is disconnected and must resume.</summary>
+    public int OutboundQueueLimit { get; set; } = 512;
+
+    /// <summary>Bearer token for GET /metrics. Empty serves /metrics only to loopback callers.</summary>
+    public string MetricsToken { get; set; } = "";
 }
 
 public interface IClock
