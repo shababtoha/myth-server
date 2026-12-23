@@ -181,13 +181,17 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
         var play = actorState.LegalPlays![0];
         var accepted = await actor.CommandAsync(Msg.V3Play, new V3PlayPayload { CardInstanceId = play.CardInstanceId, Lane = play.Lane, Stance = play.Stance });
         Assert.Equal("result", accepted.Kind);
+        // Some plays open a choice for the player who made it (Velites, Remus, Camilla, Numa).
+        // Only that player's view shows the choice; both views then keep that seat to act.
+        var mine = (await WaitUntil(actor, item => item.Type == Msg.V3Resolved, Cancel())).ReadPayload<V3ResolvedPayload>()!;
+        var openedChoice = mine.State!.Choice?.Seat == actorState.YourSeat;
+        var expectedSeat = openedChoice ? actorState.YourSeat : 1 - actorState.YourSeat;
         foreach (var seat in new[] { a, b })
         {
             var resolved = (await WaitUntil(seat, item => item.Type == Msg.V3Resolved, Cancel())).ReadPayload<V3ResolvedPayload>()!;
             Assert.Equal(0, resolved.ActionIndex);
             Assert.Contains(resolved.Events!, e => e.Kind == "CardPlayed" && e.CardInstanceId == play.CardInstanceId);
-            // The turn passes, unless the play opened a choice for the player who made it.
-            Assert.True(resolved.State!.SeatToAct == 1 - actorState.YourSeat || resolved.State.Choice?.Seat == actorState.YourSeat);
+            Assert.Equal(expectedSeat, resolved.State!.SeatToAct);
         }
         var clock = await WaitUntil(a, item => item.Type == V3Msg.Clock, Cancel());
         Assert.True(clock.Payload!.Value.TryGetProperty("actionIndex", out _));
