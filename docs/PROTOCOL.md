@@ -261,6 +261,8 @@ After every input the server sends `match.v3.clock` (no `seq`, not in the resume
 
 `seatToAct` is `-1` when no clock is running, for example while the AI is thinking. `deadline` is server time; count down from `seconds` locally rather than trusting the device clock.
 
+In friend (`private`) matches the server waits a silent `friendTurnGraceMilliseconds` (default 2000) past the deadline before it times the seat out. The clock still shows the normal deadline, and a play, pick or pass that arrives in the grace counts as usual. Queue matches have no grace.
+
 ### Against the AI
 
 `queue.join` with `{ "mode": "ai" }` starts a match at once against the server's random AI (`MythicRandomAI`): it plays a random legal, affordable card and random legal picks. You are seat `a`. The AI waits `aiThinkMilliseconds` (default 900) before each input so the client can show the previous one. It has no clock and never disconnects. `match.rematch` after an AI match starts a new one at once, because the AI always accepts. AI matches do not change Elo.

@@ -494,7 +494,8 @@ public sealed class GameCoordinator : IGameCoordinator
             TimeSpan.FromSeconds(_options.TurnTimeoutSeconds),
             TimeSpan.FromMilliseconds(Math.Max(0, _options.AiThinkMilliseconds)),
             TimeSpan.FromSeconds(_options.DisconnectGraceSeconds),
-            _logger, _journal);
+            _logger, _journal,
+            mode == "private" ? TimeSpan.FromMilliseconds(Math.Max(0, _options.FriendTurnGraceMilliseconds)) : TimeSpan.Zero);
         actor.OnFinished = ReleaseForRematch;
         _journal.Begin(new StoredMatch(
             id, mode,

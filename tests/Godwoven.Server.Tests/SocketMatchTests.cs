@@ -365,6 +365,111 @@ public class PlayClockTests
         await aria.CommandAsync(Msg.MatchConcede, new EmptyPayload());
     }
 
+    sealed class GraceApp : GodwovenApp
+    {
+        protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.UseSetting("Server:TurnTimeoutSeconds", "1");
+            builder.UseSetting("Server:FriendTurnGraceMilliseconds", "1500");
+        }
+    }
+
+    [Fact]
+    public async Task A_friend_match_times_out_only_after_the_silent_grace()
+    {
+        await using var app = new GraceApp();
+        var http = app.CreateClient();
+        var (host, guest) = await FriendPair(app, http);
+        await using var _h = host;
+        await using var _g = guest;
+        var (clock, deadline) = await FirstClock(host);
+        Assert.Equal(1, WireRead.Long(clock.Payload, "seconds"));
+        var late = await TimeOutSeenAt(host, TimeSpan.FromSeconds(15));
+        Assert.True(late - deadline >= TimeSpan.FromSeconds(1.2), $"timed out {(late - deadline).TotalMilliseconds} ms after the shown deadline");
+    }
+
+    [Fact]
+    public async Task A_friend_input_inside_the_grace_counts()
+    {
+        await using var app = new GraceApp();
+        var http = app.CreateClient();
+        var (host, guest) = await FriendPair(app, http);
+        await using var _h = host;
+        await using var _g = guest;
+        var state = (await WaitFor(host, Msg.V3State)).ReadPayload<V3StateView>()!;
+        var acting = state.SeatToAct == 0 ? host : guest;
+        var (_, deadline) = await FirstClock(host);
+        var wait = deadline + TimeSpan.FromMilliseconds(500) - DateTimeOffset.UtcNow;
+        if (wait > TimeSpan.Zero) await Task.Delay(wait);
+        var pass = await acting.CommandAsync(Msg.V3Pass, new EmptyPayload());
+        Assert.Equal("result", pass.Kind);
+        var resolved = (await WaitFor(host, Msg.V3Resolved)).ReadPayload<V3ResolvedPayload>()!;
+        Assert.DoesNotContain(resolved.Events!, e => e.Kind == "TimedOut");
+        await host.CommandAsync(Msg.MatchConcede, new EmptyPayload());
+    }
+
+    [Fact]
+    public async Task Queue_matches_get_no_turn_grace()
+    {
+        await using var app = new GraceApp();
+        var http = app.CreateClient();
+        await using var a = await Connect(app, http, "Aria");
+        await using var b = await Connect(app, http, "Bram");
+        await a.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        await b.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        var (_, deadline) = await FirstClock(a);
+        var late = await TimeOutSeenAt(a, TimeSpan.FromSeconds(15));
+        Assert.True(late - deadline < TimeSpan.FromSeconds(1.0), $"timed out {(late - deadline).TotalMilliseconds} ms after the shown deadline");
+        await a.CommandAsync(Msg.MatchConcede, new EmptyPayload());
+    }
+
+    static async Task<(GodwovenClient Host, GodwovenClient Guest)> FriendPair(GodwovenApp app, HttpClient http)
+    {
+        var host = await Connect(app, http, "Host");
+        var guest = await Connect(app, http, "Guest");
+        var created = await host.CommandAsync(Msg.RoomCreate, new EmptyPayload());
+        await guest.CommandAsync(Msg.RoomJoin, new RoomJoinPayload { Code = WireRead.String(created.Payload, "code") });
+        await host.CommandAsync(Msg.RoomStart, new EmptyPayload());
+        return (host, guest);
+    }
+
+    static async Task<Envelope> WaitFor(GodwovenClient client, string type)
+    {
+        var until = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < until)
+        {
+            var found = client.History.FirstOrDefault(item => item.Type == type);
+            if (found != null) return found;
+            await Task.Delay(20);
+        }
+        throw new TimeoutException("No " + type);
+    }
+
+    static async Task<(Envelope Clock, DateTimeOffset Deadline)> FirstClock(GodwovenClient client)
+    {
+        var until = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < until)
+        {
+            var clock = client.History.FirstOrDefault(item => item.Type == V3Msg.Clock && !string.IsNullOrEmpty(WireRead.String(item.Payload, "deadline")));
+            if (clock != null) return (clock, DateTimeOffset.Parse(WireRead.String(clock.Payload, "deadline")!, null, System.Globalization.DateTimeStyles.RoundtripKind));
+            await Task.Delay(20);
+        }
+        throw new TimeoutException("No clock");
+    }
+
+    static async Task<DateTimeOffset> TimeOutSeenAt(GodwovenClient client, TimeSpan limit)
+    {
+        var until = DateTime.UtcNow + limit;
+        while (DateTime.UtcNow < until)
+        {
+            if (client.History.Any(item => item.Type == Msg.V3Resolved && item.ReadPayload<V3ResolvedPayload>()!.Events!.Any(e => e.Kind == "TimedOut")))
+                return DateTimeOffset.UtcNow;
+            await Task.Delay(20);
+        }
+        throw new TimeoutException("No time-out");
+    }
+
     static async Task<GodwovenClient> Connect(GodwovenApp app, HttpClient http, string name)
     {
         var login = await GodwovenClient.GuestAsync(http, name);

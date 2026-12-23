@@ -61,6 +61,7 @@ public sealed class MatchActor
     readonly TimeSpan _playTimeout;
     readonly TimeSpan _aiDelay;
     readonly TimeSpan _grace;
+    readonly TimeSpan _turnGrace;
     readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
     long _seq;
     bool _started;
@@ -79,7 +80,8 @@ public sealed class MatchActor
         TimeSpan aiDelay,
         TimeSpan grace,
         ILogger logger,
-        IMatchJournal journal)
+        IMatchJournal journal,
+        TimeSpan turnGrace = default)
     {
         Id = id;
         Mode = mode;
@@ -87,6 +89,7 @@ public sealed class MatchActor
         _playTimeout = playTimeout;
         _aiDelay = aiDelay;
         _grace = grace;
+        _turnGrace = turnGrace < TimeSpan.Zero ? TimeSpan.Zero : turnGrace;
         _logger = logger;
         _journal = journal;
         _setup = new MythicSetup
@@ -397,7 +400,9 @@ public sealed class MatchActor
         var seat = _match.SeatToAct;
         var actionIndex = _match.Actions.Count;
         var ai = _seats[seat].IsAi && _ai != null;
-        var delay = ai ? _aiDelay : _playTimeout;
+        // The timeout fires a silent grace after the deadline clients are shown,
+        // so an input sent right at 0 still counts.
+        var delay = ai ? _aiDelay : _playTimeout + _turnGrace;
         var clocked = !ai && _playTimeout > TimeSpan.Zero;
         _clockView = new V3ClockPayload
         {

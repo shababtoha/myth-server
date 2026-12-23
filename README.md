@@ -114,6 +114,7 @@ GitHub Actions runs the test suite, the image build, and the compose end-to-end 
 | `Server:HeartbeatTimeoutSeconds` | 30 | Silence after which the socket is closed. |
 | `Server:DisconnectGraceSeconds` | 20 | How long a dropped match waits before a forfeit. `0` forfeits immediately. |
 | `Server:TurnTimeoutSeconds` | 25 | Seconds per input before the server times the seat out. `0` disables the clock. |
+| `Server:FriendTurnGraceMilliseconds` | 2000 | Silent extra time after each turn's deadline in friend matches. The clock shown to clients does not include it. |
 | `Server:AiThinkMilliseconds` | 900 | The random AI's pause before each input. |
 | `Server:MatchRetentionSeconds` | 600 | How long a finished match can still be resumed. |
 | `Server:ShutdownDrainSeconds` | 8 | How long `/ready` stays failing while sockets close. |
