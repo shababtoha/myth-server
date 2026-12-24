@@ -279,7 +279,7 @@ All three are commands. The result is `{ "accepted": true }` or an error. The bo
 
 | Type | Payload | Notes |
 | --- | --- | --- |
-| `match.v3.play` | `{ "cardInstanceId": 12, "lane": 0, "stance": "Offense" }` | A hand card from `legalPlays`. The stance is the lane's own (Offense in lane 0, Defense in lane 1) unless `legalPlays` offers both, as where a Janus passive works. |
+| `match.v3.play` | `{ "cardInstanceId": 12, "lane": 0, "stance": "Offense" }` | A hand card from `legalPlays`. The stance is always the lane's own: Offense in lane 0, Defense in lane 1. |
 | `match.v3.choose` | `{ "picks": [57] }` | Answers `state.choice`: between `min` and `max` ids from `options`. |
 | `match.v3.pass` | `{}` | Passes the rest of your round. |
 
