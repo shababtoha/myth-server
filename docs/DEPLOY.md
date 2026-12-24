@@ -58,6 +58,8 @@ curl -fsS http://127.0.0.1:8080/ready
 
 `/health` answers as soon as the process is up. `/ready` answers 503 while the process is draining on shutdown.
 
+On shutdown the server ends every live match as a draw with reason `server_restart` (no Elo change) and cancels open patron picks, then closes the sockets. Matches are kept only in memory and a new process never resumes or replays them, so a deploy that changes the rules cannot carry an old match over.
+
 Migrations run when the server starts, and they retry for about 15 seconds while Postgres becomes ready. To apply them once and exit, after the image exists:
 
 ```bash

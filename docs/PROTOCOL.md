@@ -155,7 +155,7 @@ Result when this command completed the pair:
 { "queued": false, "matched": true, "matchId": "…", "mode": "casual" }
 ```
 
-Both seats then receive `queue.matched` (no `seq`):
+The pairing first opens the blind [patron pick](#patron-pick): each person gets `match.v3.pick`. When both picks are in, or the pick time runs out, both seats receive `queue.matched` (no `seq`):
 
 ```json
 {
@@ -202,7 +202,51 @@ Disconnecting before the match starts leaves the room the same way `room.leave` 
 
 Matches run the v0.3 rules engine (`Yggdrasil.Rules.Mythic`, 60 cards plus Baldr): two lanes, best of 9, first to 5 round wins. The rules are in Yggdrasil's `Docs/MYTHIC-V03.md`. The wire DTOs are in `Yggdrasil.Protocol` (`MythicPayloads.cs`), and the server maps the engine with `MythicProtocol` from `Yggdrasil.Protocol.Mythic`.
 
-Seats are `0` and `1` inside v3 payloads. Lifecycle messages (`queue.matched`, `room.started`, `match.game_over`, rematch) still say `"a"` and `"b"`. Seat `a` is `0`. Lanes are `0` (I) and `1` (II). Stances are `"Offense"` and `"Defense"`. Every per-seat array of lane numbers, such as `laneScores`, is indexed `seat * 2 + lane`.
+Seats are `0` and `1` inside v3 payloads. Lifecycle messages (`queue.matched`, `room.started`, `match.game_over`, rematch) still say `"a"` and `"b"`. Seat `a` is `0`. Lane `0` is the Offense lane and lane `1` the Defense lane, for both seats. Stances are `"Offense"` and `"Defense"`. Every per-seat array of lane numbers, such as `laneScores`, is indexed `seat * 2 + lane`.
+
+### Patron pick
+
+Every match (queue, friend room, against the AI, and rematches) starts with a blind pick of two patron Gods per seat. The match does not exist yet: no `queue.matched`, `room.started`, `match.v3.started` or state is sent, and nothing about one seat's pick reaches the other, until both seats have picked or the time is up. The opponent's faction is not shown during the pick either.
+
+1. Each person receives `match.v3.pick` (no `seq`; `matchId` is the id the match will have, the same id the `queue.join`, `room.start` or `match.rematch` result gave):
+
+   ```json
+   {
+     "matchId": "…", "mode": "private", "yourSeat": "a", "seatIndex": 0,
+     "faction": "GREEK",
+     "gods": ["GR15", "GR16", "GR18", "GR17", "GR19", "GR20"],
+     "starter": { "offense": "GR17", "defense": "GR15" },
+     "seconds": 30, "deadline": "2026-12-24T12:00:30.0000000+00:00",
+     "opponent": { "playerId": "…", "displayName": "Bryn", "name": "Bryn" },
+     "rematch": false
+   }
+   ```
+
+   `gods` are every God of your faction. `starter` is the pair you get if you don't pick in time: Greek Athena / Zeus, Norse Tyr / Loki, Roman Jupiter / Neptune (Offense / Defense). `current` is your own pick so far, if any; it appears when the pick is sent again after a reconnect or a resume.
+
+2. Send `match.v3.patrons` with `V3PatronPicksPayload`:
+
+   ```json
+   { "offense": "GR19", "defense": "GR18" }
+   ```
+
+   `offense` goes in the Offense lane and `defense` in the Defense lane. Both must be different Gods of your faction. The result is `{ "accepted": true }`. You can send it again to change your pick until both seats have picked. Errors: `PAYLOAD_INVALID` (missing ids, not a God, the same God twice, or another faction's God, with the reason as `message`) and `WRONG_PHASE` when no pick is open.
+
+3. After each accepted pick both seats receive `match.v3.picked` (no `seq`). It says who has picked, never what:
+
+   ```json
+   { "matchId": "…", "seat": "a", "seatIndex": 0, "picked": [true, false] }
+   ```
+
+4. When both have picked, or after `patronPickSeconds` (default 30), the match starts as described in [Start](#start). A seat that had not picked gets its starter pair, and `match.v3.started` marks it `"autoPicked": true`. The AI picks two random Gods of its faction at once.
+
+While the pick is open, `match.v3.play`, `match.v3.choose` and `match.v3.pass` are `WRONG_PHASE`, and `queue.join`, `room.create` and `room.join` are `ALREADY_IN_MATCH`. `match.leave`, `match.concede` and `match.forfeit` cancel the pick for both seats, which then receive `match.v3.pick_cancelled` (no `seq`) and are free again:
+
+```json
+{ "matchId": "…", "reason": "left", "seat": "a" }
+```
+
+`reason` is `left` or `server_restart`. Dropping the socket does not cancel the pick: reconnect and `session.resume` (or reconnect with the token) and `match.v3.pick` is sent again. If you are still away when the pick ends, the match starts with your starter pair and the usual disconnect grace.
 
 ### Start
 
@@ -212,18 +256,22 @@ After `queue.matched` or `room.started`, each seat receives, in order and with `
 
    ```json
    {
-     "matchId": "…", "mode": "private", "catalog": "mythic-v0.3", "yourSeat": 0,
+     "matchId": "…", "mode": "private", "catalog": "mythic-v0.3-gods", "yourSeat": 0,
      "roundsToWin": 5, "maxRounds": 9, "playSeconds": 25,
      "seats": [
-       { "index": 0, "seat": "a", "playerId": "…", "name": "Aria", "faction": "GREEK", "gods": ["GR15", "GR17"], "isAi": false },
-       { "index": 1, "seat": "b", "playerId": "ai-random", "name": "Random AI", "faction": "NORSE", "gods": ["NO15", "NO18"], "isAi": true }
+       { "index": 0, "seat": "a", "playerId": "…", "name": "Aria", "faction": "GREEK", "patrons": ["GR19", "GR18"], "autoPicked": false, "isAi": false },
+       { "index": 1, "seat": "b", "playerId": "ai-random", "name": "Random AI", "faction": "NORSE", "patrons": ["NO19", "NO17"], "autoPicked": false, "isAi": true }
      ]
    }
    ```
 
 2. `match.v3.state`: the full `V3StateView` for that seat. Your hand is listed; the other hand is only `handCount`. `seatToAct` says who must act, `choice` is the open choice (if any), and `legalPlays` lists every affordable card, lane and stance for you right now (empty when it is not your turn).
 
-Nothing else is needed before the first input. Each player uses a starter deck (two of each Human, one of each Hero) and the faction's default Gods.
+`patrons` are `[Offense lane, Defense lane]`. This is the first message that shows the other seat's faction and patrons.
+
+Nothing else is needed before the first input. Each player uses a starter deck (two of each Human, one of each Hero) and the patrons from the pick.
+
+Each seat in `V3StateView.seats` has `patrons` (same order), `pantheonCount` (the faction's other Gods, kept aside face down), `favoursReceived` and `favoursLeft`. There is no God reserve: a round loser gets a random God from its pantheon into hand (Divine Favour). The `DivineFavour` event goes to both seats, but only its owner sees which God: for the other seat `cardId` and `cardIds` are left out, `cardInstanceId` is `-1` and `text` is the public line. `PatronPassive` events mark a patron's passive firing.
 
 ### Inputs
 
@@ -231,7 +279,7 @@ All three are commands. The result is `{ "accepted": true }` or an error. The bo
 
 | Type | Payload | Notes |
 | --- | --- | --- |
-| `match.v3.play` | `{ "cardInstanceId": 12, "lane": 0, "stance": "Offense" }` | A Hand or God card from `legalPlays`. |
+| `match.v3.play` | `{ "cardInstanceId": 12, "lane": 0, "stance": "Offense" }` | A hand card from `legalPlays`. The stance is the lane's own (Offense in lane 0, Defense in lane 1) unless `legalPlays` offers both, as where a Janus passive works. |
 | `match.v3.choose` | `{ "picks": [57] }` | Answers `state.choice`: between `min` and `max` ids from `options`. |
 | `match.v3.pass` | `{}` | Passes the rest of your round. |
 
@@ -275,7 +323,9 @@ When the engine ends the match, or a player quits or runs out of disconnect grac
 { "outcome": "a", "winnerSeat": "a", "winnerName": "Aria", "reason": "rounds", "gloryA": 5, "gloryB": 3, "nameA": "Aria", "nameB": "Random AI" }
 ```
 
-`outcome` is `a`, `b`, or `draw`. `reason` is `rounds` (the engine finished it), `concede`, `leave`, `forfeit`, or `disconnect`. `gloryA` and `gloryB` are round wins.
+`outcome` is `a`, `b`, or `draw`. `reason` is `rounds` (the engine finished it), `concede`, `leave`, `forfeit`, `disconnect`, or `server_restart`.
+
+`server_restart` means the server is shutting down, for example for a deploy. The match ends as a draw with no Elo change. Matches live only in the server's memory and are never resumed or replayed by a new process, so a deploy with new rules cannot carry an old match over; open pick phases get `match.v3.pick_cancelled` with the same reason. `gloryA` and `gloryB` are round wins.
 
 Other match-log events keep their v2 names: `match.opponent_disconnected` and `match.opponent_reconnected`.
 
@@ -289,7 +339,7 @@ After `match.game_over` the server frees both seats immediately, so `queue.join`
 { "matchId": "…", "seat": "a", "playerId": "…", "displayName": "Aria", "name": "Aria", "expiresAt": "2026-12-07T16:40:00.0000000+00:00" }
 ```
 
-When the second player also sends `match.rematch` before `expiresAt`, the server deals a new match: new `matchId`, new seed, same two players and the same mode. The second result is `{ "accepted": true, "waiting": false, "matched": true, "matchId", "previousMatchId" }`. Both then receive `queue.matched` or `room.started` with `rematch: true` and `previousMatchId`, then a normal `match.v3.started` and `match.v3.state`. Each player keeps the faction from their last `queue.join`, `room.create` or `room.join`.
+When the second player also sends `match.rematch` before `expiresAt`, the server deals a new match: new `matchId`, new seed, same two players and the same mode. The second result is `{ "accepted": true, "waiting": false, "matched": true, "matchId", "previousMatchId" }`. Both then receive `queue.matched` or `room.started` with `rematch: true` and `previousMatchId`, then a normal `match.v3.started` and `match.v3.state`. A rematch opens a new [patron pick](#patron-pick) first. Each player keeps the faction from their last `queue.join`, `room.create` or `room.join`.
 
 If the other player sends `match.leave` or `match.concede`, queues, or disconnects during the window, both sockets receive `match.rematch_declined` (no `seq`):
 
@@ -338,6 +388,10 @@ Leaving the queue is immediate. Friend rooms that have not started are left imme
 
 `info` is the `match.v3.started` header. `state` is your current `V3StateView`, and the socket also receives it as a `match.v3.state` event with `seq` equal to `currentSeq`. `events` are your projection of every log entry with `seq > afterSeq`, for catching up on animation; `state` already includes their effect. A socket that reconnects with a token while a match is live also gets `match.v3.state` and `match.v3.clock` straight away.
 
+During a patron pick the result has `matchId`, `yourSeat`, `seatIndex` and `pick` (the `match.v3.pick` payload) instead of `info`, `state`, `clock` and `events`, and the socket also receives `match.v3.pick` again.
+
+The database's match event log (`match_events`) records every input with its events unfiltered, including which God each Divine Favour gave. It is private: no endpoint serves it, and it must not be shared with players.
+
 Welcome's `matchId` tells the client that a resume is required. Until resume, the new socket is subscribed for future events, and anything that happened while the player was away is only in the resume list.
 
 ## HTTP
@@ -356,6 +410,7 @@ Native Android and Windows builds send no `Origin` header, so CORS does not affe
 
 - Guest login, then the WebSocket, then `session.ping` → `session.pong`.
 - Queue (`casual`, `ranked`, `ai`) and friend-room screens from the messages above, with an optional faction picker.
+- A patron pick screen: on `match.v3.pick`, show the faction's Gods and a countdown to `deadline`, send `match.v3.patrons`, show `match.v3.picked`, and handle `match.v3.pick_cancelled`.
 - A board driven only by `match.v3.state` and `match.v3.resolved`. Animate `resolved.events` in order, then adopt `resolved.state`.
 - Inputs from the local seat only when `state.seatToAct` is your seat: `match.v3.choose` when `state.choice` is set, otherwise `match.v3.play` from `state.legalPlays` or `match.v3.pass`. `match.concede`, `match.leave`, `match.forfeit`, and `match.rematch` can be sent any time.
 - A countdown from `match.v3.clock`.

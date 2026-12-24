@@ -168,12 +168,14 @@ public sealed class ShutdownDrain : IHostedService
     readonly ServerMetrics _metrics;
     readonly LiveSessions _sessions;
     readonly IMatchJournal _journal;
+    readonly IGameCoordinator _coordinator;
     readonly IOptions<ServerOptions> _options;
     readonly IHostApplicationLifetime _lifetime;
     readonly ILogger<ShutdownDrain> _logger;
 
-    public ShutdownDrain(ServerMetrics metrics, LiveSessions sessions, IMatchJournal journal, IOptions<ServerOptions> options, IHostApplicationLifetime lifetime, ILogger<ShutdownDrain> logger)
+    public ShutdownDrain(ServerMetrics metrics, LiveSessions sessions, IMatchJournal journal, IGameCoordinator coordinator, IOptions<ServerOptions> options, IHostApplicationLifetime lifetime, ILogger<ShutdownDrain> logger)
     {
+        _coordinator = coordinator;
         _metrics = metrics;
         _sessions = sessions;
         _journal = journal;
@@ -188,6 +190,14 @@ public sealed class ShutdownDrain : IHostedService
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         _metrics.Draining = true;
+        // Live matches end here with no winner. A new process never resumes or replays them, so a
+        // deploy with new rules cannot carry an old match over.
+        try
+        {
+            await _coordinator.ShutdownAsync();
+            await Task.Delay(TimeSpan.FromMilliseconds(300), cancellationToken);
+        }
+        catch (Exception ex) { _logger.LogError(ex, "Live matches were not all ended during shutdown."); }
         _sessions.CloseAll();
         var delay = TimeSpan.FromSeconds(Math.Max(0, _options.Value.ShutdownDrainSeconds));
         try { await Task.Delay(delay, cancellationToken); }

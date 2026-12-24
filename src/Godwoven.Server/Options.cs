@@ -28,6 +28,8 @@ public sealed class ServerOptions
     public int TurnTimeoutSeconds { get; set; } = 25;
     /// <summary>Silent extra time after each turn's deadline in friend matches, so a card dropped at 0 still counts. Clients are still shown the normal deadline.</summary>
     public int FriendTurnGraceMilliseconds { get; set; } = 2000;
+    /// <summary>Seconds each player has to pick two patron Gods before a match. A seat that doesn't pick gets its faction's starter pair. 0 skips the pick.</summary>
+    public int PatronPickSeconds { get; set; } = 30;
     /// <summary>How long the random AI waits before each input, so a client can show the previous one.</summary>
     public int AiThinkMilliseconds { get; set; } = 900;
     public int ShutdownDrainSeconds { get; set; } = 8;

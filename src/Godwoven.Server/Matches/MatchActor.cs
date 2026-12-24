@@ -24,8 +24,8 @@ public sealed record MatchReply(bool Ok, string Code = "", string Message = "")
     public static MatchReply Fail(string code, string message) => new(false, code, message);
 }
 
-/// <summary>One side of a match: a person, or the random AI.</summary>
-public sealed record MatchSeat(string PlayerId, string Name, string Faction, bool IsAi);
+/// <summary>One side of a match: a person, or the random AI, with its two patron Gods (Offense lane first).</summary>
+public sealed record MatchSeat(string PlayerId, string Name, string Faction, bool IsAi, IReadOnlyList<string> Patrons, bool AutoPicked = false);
 
 /// <summary>
 /// One v0.3 match (<see cref="MythicMatch"/>), one loop. Sockets and timers only enqueue work, so the
@@ -43,7 +43,8 @@ public sealed class MatchActor
         public required JsonElement[] PerSeat;
     }
 
-    public const string CatalogId = "mythic-v0.3";
+    /// <summary>The rules a match runs on. Matches are never carried over a restart, so a new id only marks history rows.</summary>
+    public const string CatalogId = "mythic-v0.3-gods";
 
     readonly Channel<Func<Task>> _inbox = Channel.CreateUnbounded<Func<Task>>(new UnboundedChannelOptions
     {
@@ -95,16 +96,19 @@ public sealed class MatchActor
         _setup = new MythicSetup
         {
             Seed = seed,
-            Seats = new[]
-            {
-                MythicDecks.Starter(seatA.Faction, seatA.Name),
-                MythicDecks.Starter(seatB.Faction, seatB.Name)
-            }
+            Seats = new[] { SeatSetup(seatA), SeatSetup(seatB) }
         };
         var invalid = MythicMatch.Validate(_setup);
         if (invalid != null) throw new InvalidOperationException("Match setup is invalid: " + invalid);
         _match = new MythicMatch(_setup);
         if (seatA.IsAi || seatB.IsAi) _ai = new MythicRandomAI(unchecked(seed * 31 + 7));
+    }
+
+    static MythicSeatSetup SeatSetup(MatchSeat seat)
+    {
+        var setup = MythicDecks.Starter(seat.Faction, seat.Name);
+        setup.Gods = seat.Patrons.ToList();
+        return setup;
     }
 
     public string Id { get; }
@@ -207,6 +211,21 @@ public sealed class MatchActor
             ArmGrace(seat);
         }, ct);
 
+    /// <summary>Marks a seat that never connected to this match as away, so the disconnect grace applies to it.</summary>
+    public Task AwayAsync(string playerId, CancellationToken ct) =>
+        Enqueue(() =>
+        {
+            if (_finished || _subs.ContainsKey(playerId)) return;
+            var seat = IndexOf(playerId);
+            PublishPublic(Msg.OpponentDisconnected, new OpponentDisconnectedPayload
+            {
+                Seat = V3Wire.SeatName(seat),
+                Name = _seats[seat].Name,
+                GraceSeconds = (int)_grace.TotalSeconds
+            });
+            ArmGrace(seat);
+        }, ct);
+
     public Task BroadcastAsync(Func<string, string, Envelope> perSeat, CancellationToken ct) =>
         Enqueue(() =>
         {
@@ -226,6 +245,11 @@ public sealed class MatchActor
                 Id, PlayerA, FactionA, PlayerB, FactionB, Mode, _match.Opener);
             Arm();
         }, ct);
+
+    /// <summary>Ends the match with no winner because the server is going down. Nothing is replayed after a restart.</summary>
+    public Task EndForShutdownAsync(CancellationToken ct) => Enqueue(() => Finish(-1, ServerRestart), ct);
+
+    public const string ServerRestart = "server_restart";
 
     public Task<MatchReply> CommandAsync(string playerId, string type, JsonElement? payload, CancellationToken ct) =>
         Enqueue(() =>
@@ -351,7 +375,8 @@ public sealed class MatchActor
             PlayerId = s.PlayerId,
             Name = s.Name,
             Faction = s.Faction,
-            Gods = _setup.Seats[index].Gods.ToArray(),
+            Patrons = _setup.Seats[index].Gods.ToArray(),
+            AutoPicked = s.AutoPicked,
             IsAi = s.IsAi
         }).ToArray()
     };
@@ -370,12 +395,17 @@ public sealed class MatchActor
                 name = s.Name,
                 faction = s.Faction,
                 isAi = s.IsAi,
-                gods = _setup.Seats[index].Gods,
+                patrons = _setup.Seats[index].Gods,
+                autoPicked = s.AutoPicked,
                 deck = _setup.Seats[index].Deck
             })
         });
 
-    /// <summary>The input and its public events. With the opening audit, the match can be replayed.</summary>
+    /// <summary>
+    /// The input and its public events, unfiltered: a Divine Favour shows the God drawn, which the other
+    /// seat never sees. The journal is private and no endpoint serves it. With the opening audit, the
+    /// match can be replayed.
+    /// </summary>
     static string Audit(MythicAction action, MythicResult result) =>
         JsonSerializer.Serialize(new
         {

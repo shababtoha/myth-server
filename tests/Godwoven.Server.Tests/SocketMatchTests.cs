@@ -137,6 +137,7 @@ public class SocketMatchTests : IClassFixture<GodwovenApp>
         await using var bryn = await Connect(http, "Bryn");
         await aria.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         await bryn.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        await WaitUntil(aria, item => item.Type == V3Msg.Started, Cancel());
         Assert.Equal("result", (await aria.CommandAsync(Msg.MatchForfeit, new EmptyPayload())).Kind);
         await WaitUntil(bryn, item => item.Type == Msg.GameOver, Cancel());
         Assert.Equal("result", (await aria.CommandAsync(Msg.MatchRematch, new EmptyPayload())).Kind);

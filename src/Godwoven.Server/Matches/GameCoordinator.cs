@@ -21,6 +21,8 @@ public interface IGameCoordinator
     Task DisconnectedAsync(string playerId);
     Task SweepAsync();
     Task RebindAsync(string playerId, ChannelWriter<Envelope> sink, CancellationToken ct);
+    /// <summary>Ends every open patron pick and live match before the process stops. Nothing is carried over a restart.</summary>
+    Task ShutdownAsync();
 }
 
 public sealed class GameCoordinator : IGameCoordinator
@@ -32,6 +34,8 @@ public sealed class GameCoordinator : IGameCoordinator
         public string? RoomCode;
         public string? MatchId;
         public string? RematchId;
+        /// <summary>The open patron pick this player is in. The match does not exist until both seats pick.</summary>
+        public string? DraftId;
         /// <summary>The faction from the last queue.join, room.create or room.join. Null is random.</summary>
         public string? Faction;
         public ChannelWriter<Envelope>? Sink;
@@ -55,6 +59,29 @@ public sealed class GameCoordinator : IGameCoordinator
         public CancellationTokenSource Timer = new();
     }
 
+    /// <summary>
+    /// The blind patron pick before a match. Each seat's pick is kept here, never sent to the other seat,
+    /// and the match is created only when both seats have picked or the time runs out.
+    /// </summary>
+    sealed class PatronDraft
+    {
+        public required string Id;
+        public required string Mode;
+        public required PlayerRecord First;
+        public required PlayerRecord Second;
+        public required string[] Factions;
+        public required int Seed;
+        public string? PreviousMatchId;
+        public DateTimeOffset Deadline;
+        public readonly List<string>?[] Picks = new List<string>?[2];
+        public readonly bool[] AutoPicked = new bool[2];
+        public bool Closed;
+        public CancellationTokenSource Timer = new();
+        public PlayerRecord Player(int seat) => seat == 0 ? First : Second;
+        public int SeatOf(string playerId) => First.Id == playerId ? 0 : Second.Id == playerId ? 1 : -1;
+        public bool Complete => Picks[0] != null && Picks[1] != null;
+    }
+
     readonly IPlayerRepository _players;
     readonly IMatchJournal _journal;
     readonly IMatchmaker _matchmaker;
@@ -66,6 +93,7 @@ public sealed class GameCoordinator : IGameCoordinator
     readonly Dictionary<string, Presence> _presence = new(StringComparer.Ordinal);
     readonly Dictionary<string, MatchActor> _matches = new(StringComparer.Ordinal);
     readonly Dictionary<string, RematchOffer> _rematches = new(StringComparer.Ordinal);
+    readonly Dictionary<string, PatronDraft> _drafts = new(StringComparer.Ordinal);
     readonly object _gate = new();
     int _seeds;
     PlayerRecord? _aiPlayer;
@@ -113,7 +141,7 @@ public sealed class GameCoordinator : IGameCoordinator
                 Rating = presence.Player.Rating,
                 Protocol = Codec.Version,
                 HeartbeatSeconds = _options.HeartbeatIntervalSeconds,
-                MatchId = presence.MatchId,
+                MatchId = presence.MatchId ?? presence.DraftId,
                 RematchMatchId = presence.RematchId,
                 RoomCode = presence.RoomCode,
                 Queued = presence.QueueMode
@@ -140,6 +168,7 @@ public sealed class GameCoordinator : IGameCoordinator
                 Msg.RoomJoin => JoinRoom(player, id, Body<RoomJoinPayload>(payload)?.Code ?? "", Faction(payload)),
                 Msg.RoomLeave => LeaveRoom(player.Id, id),
                 Msg.RoomStart => await StartRoomAsync(player, id, sink, ct),
+                Msg.V3Patrons => await PickPatronsAsync(player.Id, id, payload, ct),
                 Msg.MatchRematch => await RematchAsync(player, id, ct),
                 Msg.MatchLeave or Msg.MatchConcede => await LeaveOrConcedeAsync(player, type, id, payload, ct),
                 Msg.V3Play or Msg.V3Choose or Msg.V3Pass or Msg.MatchForfeit => await MatchCommandAsync(player.Id, type, id, payload, ct),
@@ -208,7 +237,7 @@ public sealed class GameCoordinator : IGameCoordinator
         IReadOnlyList<Pairing> pairs;
         lock (_gate) pairs = _matchmaker.Sweep();
         foreach (var pair in pairs)
-            await BeginMatchAsync(pair.First.Player, pair.Second.Player, pair.Mode, CancellationToken.None);
+            await OpenDraftAsync(pair.First.Player, pair.Second.Player, pair.Mode, CancellationToken.None);
         _metrics.QueueDepth(_matchmaker.Count());
     }
 
@@ -222,6 +251,7 @@ public sealed class GameCoordinator : IGameCoordinator
             presence.Sink = sink;
             if (presence.RematchId != null) CloseRematch(presence.RematchId, "queued", player.Id);
             if (presence.MatchId != null) return Envelope.Error(id, Err.AlreadyInMatch, "Leave the current match before queueing.", presence.MatchId);
+            if (presence.DraftId != null) return Envelope.Error(id, Err.AlreadyInMatch, "Finish the patron pick before queueing.", presence.DraftId);
             if (presence.RoomCode != null) return Envelope.Error(id, Err.AlreadyInRoom, "Leave the friend room before queueing.");
             if (presence.QueueMode != null) return Envelope.Error(id, Err.AlreadyQueued, "You are already in a queue.");
             presence.Faction = faction;
@@ -230,7 +260,7 @@ public sealed class GameCoordinator : IGameCoordinator
         if (vsAi)
         {
             var bot = await AiPlayerAsync(ct);
-            var aiMatchId = await BeginMatchAsync(player, bot, AiMode, ct);
+            var aiMatchId = await OpenDraftAsync(player, bot, AiMode, ct);
             return Envelope.Result(id, Msg.QueueJoin, new QueueResult { Queued = false, Matched = true, MatchId = aiMatchId, Mode = AiMode }, aiMatchId);
         }
         lock (_gate)
@@ -253,7 +283,7 @@ public sealed class GameCoordinator : IGameCoordinator
             presence.QueueMode = null;
             PresenceOf(pairing.First.Player.Id).QueueMode = null;
         }
-        var matchId = await BeginMatchAsync(pairing!.First.Player, pairing.Second.Player, pairing.Mode, ct);
+        var matchId = await OpenDraftAsync(pairing!.First.Player, pairing.Second.Player, pairing.Mode, ct);
         return Envelope.Result(id, Msg.QueueJoin, new QueueResult { Queued = false, Matched = true, MatchId = matchId, Mode = pairing.Mode }, matchId);
     }
 
@@ -274,7 +304,7 @@ public sealed class GameCoordinator : IGameCoordinator
         lock (_gate)
         {
             var presence = Require(player.Id);
-            if (presence.MatchId != null) return Envelope.Error(id, Err.AlreadyInMatch, "You are in a match.");
+            if (presence.MatchId != null || presence.DraftId != null) return Envelope.Error(id, Err.AlreadyInMatch, "You are in a match.");
             if (presence.QueueMode != null) return Envelope.Error(id, Err.AlreadyQueued, "Leave the queue before creating a room.");
             if (presence.RoomCode != null) return Envelope.Error(id, Err.AlreadyInRoom, "You are already in a room.");
             FriendRoom room;
@@ -291,7 +321,7 @@ public sealed class GameCoordinator : IGameCoordinator
         lock (_gate)
         {
             var presence = Require(player.Id);
-            if (presence.MatchId != null) return Envelope.Error(id, Err.AlreadyInMatch, "You are in a match.");
+            if (presence.MatchId != null || presence.DraftId != null) return Envelope.Error(id, Err.AlreadyInMatch, "You are in a match.");
             if (presence.QueueMode != null) return Envelope.Error(id, Err.AlreadyQueued, "Leave the queue before joining a room.");
             if (presence.RoomCode != null) return Envelope.Error(id, Err.AlreadyInRoom, "You are already in a room.");
             if (!_rooms.Join(player, code, out var room, out var error))
@@ -351,7 +381,7 @@ public sealed class GameCoordinator : IGameCoordinator
             presence.RoomCode = null;
             Require(guest.Id).RoomCode = null;
         }
-        var matchId = await BeginMatchAsync(player, guest!, "private", ct);
+        var matchId = await OpenDraftAsync(player, guest!, "private", ct);
         return Envelope.Result(id, Msg.RoomStart, new RoomStartResult { MatchId = matchId, Mode = "private" }, matchId);
     }
 
@@ -361,6 +391,14 @@ public sealed class GameCoordinator : IGameCoordinator
         lock (_gate)
         {
             var presence = Require(playerId);
+            if (presence.MatchId == null && presence.DraftId != null)
+            {
+                if (type != Msg.MatchForfeit) return Envelope.Error(id, Err.Phase, "Pick your patron Gods first (match.v3.patrons).", presence.DraftId);
+                var draftId = presence.DraftId;
+                if (!CancelDraft(draftId, "left", playerId))
+                    return Envelope.Error(id, Err.Phase, "The match is starting. Send that again in a moment.", draftId);
+                return Envelope.Result(id, type, new AcceptedPayload { Accepted = true }, draftId);
+            }
             if (presence.MatchId == null || !_matches.TryGetValue(presence.MatchId, out match))
                 return Envelope.Error(id, Err.NotInMatch, "You are not in a match.");
         }
@@ -375,6 +413,13 @@ public sealed class GameCoordinator : IGameCoordinator
         lock (_gate)
         {
             var presence = Require(player.Id);
+            if (presence.MatchId == null && presence.DraftId != null)
+            {
+                var draftId = presence.DraftId;
+                if (!CancelDraft(draftId, "left", player.Id))
+                    return Envelope.Error(id, Err.Phase, "The match is starting. Send that again in a moment.", draftId);
+                return Envelope.Result(id, type, new AcceptedPayload { Accepted = true }, draftId);
+            }
             if (presence.MatchId != null) rematchId = null;
             else if (presence.RematchId != null) rematchId = presence.RematchId;
             else return Envelope.Error(id, Err.NotInMatch, "You are not in a match.");
@@ -396,7 +441,7 @@ public sealed class GameCoordinator : IGameCoordinator
         lock (_gate)
         {
             var presence = Require(player.Id);
-            if (presence.MatchId != null)
+            if (presence.MatchId != null || presence.DraftId != null)
                 return Envelope.Error(id, Err.Phase, "Finish the current match before asking for a rematch.");
             if (presence.RematchId == null || !_rematches.TryGetValue(presence.RematchId, out var offer) || offer.Closed)
                 return Envelope.Error(id, Err.Phase, "There is no open rematch for this match.");
@@ -435,7 +480,7 @@ public sealed class GameCoordinator : IGameCoordinator
             mode = offer.Mode;
             previous = offer.MatchId;
         }
-        var matchId = await BeginMatchAsync(first!, second!, mode!, ct, previous);
+        var matchId = await OpenDraftAsync(first!, second!, mode!, ct, previous);
         return Envelope.Result(id, Msg.MatchRematch, new RematchAcceptResult
         {
             Accepted = true,
@@ -453,6 +498,19 @@ public sealed class GameCoordinator : IGameCoordinator
         {
             var presence = Require(playerId);
             presence.Sink = sink;
+            if (presence.MatchId == null && presence.DraftId != null && _drafts.TryGetValue(presence.DraftId, out var draft))
+            {
+                var seat = draft.SeatOf(playerId);
+                var pick = PickPayload(draft, seat);
+                sink.TryWrite(V3Wire.Event(V3Msg.Pick, V3Wire.Element(pick), null, draft.Id));
+                return V3Wire.Result(id, Msg.SessionResume, V3Wire.Element(new V3ResumeResult
+                {
+                    MatchId = draft.Id,
+                    YourSeat = V3Wire.SeatName(seat),
+                    SeatIndex = seat,
+                    Pick = pick
+                }), draft.Id);
+            }
             if (presence.MatchId == null || !_matches.TryGetValue(presence.MatchId, out match))
                 return Envelope.Error(id, Err.NotInMatch, "You have no match to resume.");
         }
@@ -471,25 +529,206 @@ public sealed class GameCoordinator : IGameCoordinator
         }), match.Id);
     }
 
-    async Task<string> BeginMatchAsync(PlayerRecord first, PlayerRecord second, string mode, CancellationToken ct, string? previousMatchId = null)
+    /// <summary>
+    /// Pairs two players for a match and opens the blind patron pick. The match itself, and everything
+    /// about it the other seat could learn from, starts only when both picks are in (or the time runs out).
+    /// Returns the id the match will have.
+    /// </summary>
+    async Task<string> OpenDraftAsync(PlayerRecord first, PlayerRecord second, string mode, CancellationToken ct, string? previousMatchId = null)
     {
-        ChannelWriter<Envelope>? sinkA;
-        ChannelWriter<Envelope>? sinkB;
         var id = Guid.NewGuid().ToString("N");
         var seed = HashCode.Combine(id, Interlocked.Increment(ref _seeds), _clock.UtcNow.Ticks);
         if (seed == int.MinValue || seed == 0) seed = 1;
-        string? factionA;
-        string? factionB;
+        var random = new Random(seed);
+        PatronDraft draft;
+        bool complete;
         lock (_gate)
         {
-            factionA = _presence.TryGetValue(first.Id, out var a) ? a.Faction : null;
-            factionB = _presence.TryGetValue(second.Id, out var b) ? b.Faction : null;
+            var factionA = _presence.TryGetValue(first.Id, out var a) ? a.Faction : null;
+            var factionB = _presence.TryGetValue(second.Id, out var b) ? b.Faction : null;
+            draft = new PatronDraft
+            {
+                Id = id,
+                Mode = mode,
+                First = first,
+                Second = second,
+                Factions = new[] { factionA ?? PickFaction(random), factionB ?? PickFaction(random) },
+                Seed = seed,
+                PreviousMatchId = previousMatchId,
+                Deadline = _clock.UtcNow.AddSeconds(Math.Max(0, _options.PatronPickSeconds))
+            };
+            for (var seat = 0; seat < 2; seat++)
+            {
+                var player = draft.Player(seat);
+                if (IsAi(player.Id))
+                {
+                    // The random AI picks two random patrons of its faction at once.
+                    draft.Picks[seat] = MythicDecks.RandomGods(draft.Factions[seat], random).Gods.ToList();
+                    continue;
+                }
+                var presence = Require(player.Id);
+                presence.DraftId = id;
+                presence.QueueMode = null;
+                presence.RoomCode = null;
+            }
+            _drafts[id] = draft;
+            if (_options.PatronPickSeconds <= 0) FillStarters(draft);
+            complete = draft.Complete;
+            if (complete) Close(draft);
+            else
+                for (var seat = 0; seat < 2; seat++)
+                    if (!IsAi(draft.Player(seat).Id))
+                        SendPick(draft, seat);
+            _metrics.QueueDepth(_matchmaker.Count());
         }
-        var random = new Random(seed);
+        if (complete) await BeginMatchAsync(draft, ct);
+        else _ = ExpireDraftAsync(draft);
+        return id;
+    }
+
+    async Task<Envelope> PickPatronsAsync(string playerId, string id, JsonElement? payload, CancellationToken ct)
+    {
+        PatronDraft? draft;
+        bool complete;
+        lock (_gate)
+        {
+            var presence = Require(playerId);
+            if (presence.DraftId == null || !_drafts.TryGetValue(presence.DraftId, out draft) || draft.Closed)
+                return Envelope.Error(id, Err.Phase, "There is no patron pick open.", presence.MatchId);
+            var seat = draft.SeatOf(playerId);
+            V3PatronPicksPayload? picks;
+            try { picks = Body<V3PatronPicksPayload>(payload); }
+            catch (JsonException) { picks = null; }
+            if (picks == null) return Envelope.Error(id, Err.Payload, "match.v3.patrons needs offense and defense God ids.", draft.Id);
+            if (!MythicProtocol.TryPatrons(picks, out var gods, out var error))
+                return Envelope.Error(id, Err.Payload, error ?? "Those patrons are not allowed.", draft.Id);
+            if (MythicCatalog.Get(gods![0]).Faction != draft.Factions[seat])
+                return Envelope.Error(id, Err.Payload, "Pick two Gods of your faction, " + draft.Factions[seat] + ".", draft.Id);
+            draft.Picks[seat] = gods;
+            complete = draft.Complete;
+            if (complete) Close(draft);
+            var picked = new V3PickedPayload
+            {
+                MatchId = draft.Id,
+                Seat = V3Wire.SeatName(seat),
+                SeatIndex = seat,
+                Picked = new[] { draft.Picks[0] != null, draft.Picks[1] != null }
+            };
+            for (var other = 0; other < 2; other++)
+                SendTo(draft.Player(other).Id, V3Wire.Event(V3Msg.Picked, V3Wire.Element(picked), null, draft.Id));
+        }
+        if (complete) await BeginMatchAsync(draft, ct);
+        return Envelope.Result(id, Msg.V3Patrons, new AcceptedPayload { Accepted = true }, draft.Id);
+    }
+
+    async Task ExpireDraftAsync(PatronDraft draft)
+    {
+        try
+        {
+            var delay = draft.Deadline - _clock.UtcNow;
+            if (delay < TimeSpan.Zero) delay = TimeSpan.Zero;
+            await Task.Delay(delay, draft.Timer.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        lock (_gate)
+        {
+            if (draft.Closed) return;
+            FillStarters(draft);
+            Close(draft);
+        }
+        try { await BeginMatchAsync(draft, CancellationToken.None); }
+        catch (Exception ex) { _logger.LogError(ex, "Match {MatchId} could not start after the patron pick", draft.Id); }
+    }
+
+    /// <summary>A seat that has not picked gets its faction's starter pair.</summary>
+    static void FillStarters(PatronDraft draft)
+    {
+        for (var seat = 0; seat < 2; seat++)
+        {
+            if (draft.Picks[seat] != null) continue;
+            draft.Picks[seat] = MythicDecks.StarterPatrons(draft.Factions[seat]).ToList();
+            draft.AutoPicked[seat] = true;
+        }
+    }
+
+    /// <summary>Closes the pick. The caller holds the gate and then starts the match, or has cancelled it.</summary>
+    void Close(PatronDraft draft)
+    {
+        draft.Closed = true;
+        draft.Timer.Cancel();
+        _drafts.Remove(draft.Id);
+    }
+
+    /// <summary>False when the pick has already closed and its match is starting.</summary>
+    bool CancelDraft(string draftId, string reason, string? byPlayerId)
+    {
+        if (!_drafts.TryGetValue(draftId, out var draft) || draft.Closed) return false;
+        Close(draft);
+        var seat = byPlayerId == null ? -1 : draft.SeatOf(byPlayerId);
+        var payload = V3Wire.Element(new V3PickCancelledPayload
+        {
+            MatchId = draft.Id,
+            Reason = reason,
+            Seat = seat < 0 ? null : V3Wire.SeatName(seat)
+        });
+        for (var other = 0; other < 2; other++)
+        {
+            var playerId = draft.Player(other).Id;
+            if (_presence.TryGetValue(playerId, out var presence) && presence.DraftId == draft.Id) presence.DraftId = null;
+            SendTo(playerId, V3Wire.Event(V3Msg.PickCancelled, payload, null, draft.Id));
+        }
+        _logger.LogInformation("Patron pick {MatchId} cancelled: {Reason}", draft.Id, reason);
+        return true;
+    }
+
+    void SendPick(PatronDraft draft, int seat) =>
+        SendTo(draft.Player(seat).Id, V3Wire.Event(V3Msg.Pick, V3Wire.Element(PickPayload(draft, seat)), null, draft.Id));
+
+    V3PickPayload PickPayload(PatronDraft draft, int seat)
+    {
+        var faction = draft.Factions[seat];
+        var left = draft.Deadline - _clock.UtcNow;
+        var current = draft.Picks[seat];
+        return new V3PickPayload
+        {
+            MatchId = draft.Id,
+            Mode = draft.Mode,
+            YourSeat = V3Wire.SeatName(seat),
+            SeatIndex = seat,
+            Faction = faction,
+            Gods = MythicCatalog.Gods(faction).Select(g => g.Id).ToArray(),
+            Starter = MythicProtocol.StarterPatrons(faction),
+            Seconds = Math.Max(0, (int)Math.Ceiling(left.TotalSeconds)),
+            Deadline = draft.Deadline.ToString("O"),
+            Current = current == null ? null : new V3PatronPicksPayload { Offense = current[0], Defense = current[1] },
+            Opponent = Person(draft.Player(1 - seat)),
+            Rematch = draft.PreviousMatchId != null,
+            PreviousMatchId = draft.PreviousMatchId
+        };
+    }
+
+    void SendTo(string playerId, Envelope envelope)
+    {
+        if (_presence.TryGetValue(playerId, out var presence)) presence.Sink?.TryWrite(envelope);
+    }
+
+    async Task BeginMatchAsync(PatronDraft draft, CancellationToken ct)
+    {
+        ChannelWriter<Envelope>? sinkA;
+        ChannelWriter<Envelope>? sinkB;
+        var id = draft.Id;
+        var seed = draft.Seed;
+        var mode = draft.Mode;
+        var first = draft.First;
+        var second = draft.Second;
+        var previousMatchId = draft.PreviousMatchId;
         var actor = new MatchActor(
             id, mode,
-            new MatchSeat(first.Id, first.DisplayName, factionA ?? PickFaction(random), IsAi(first.Id)),
-            new MatchSeat(second.Id, second.DisplayName, factionB ?? PickFaction(random), IsAi(second.Id)),
+            new MatchSeat(first.Id, first.DisplayName, draft.Factions[0], IsAi(first.Id), draft.Picks[0]!, draft.AutoPicked[0]),
+            new MatchSeat(second.Id, second.DisplayName, draft.Factions[1], IsAi(second.Id), draft.Picks[1]!, draft.AutoPicked[1]),
             seed,
             TimeSpan.FromSeconds(_options.TurnTimeoutSeconds),
             TimeSpan.FromMilliseconds(Math.Max(0, _options.AiThinkMilliseconds)),
@@ -533,8 +772,10 @@ public sealed class GameCoordinator : IGameCoordinator
             });
         }, ct);
         await actor.StartAsync(ct);
+        // A person who was away when the pick ended gets the usual disconnect grace.
+        if (sinkA == null && !IsAi(first.Id)) await actor.AwayAsync(first.Id, ct);
+        if (sinkB == null && !IsAi(second.Id)) await actor.AwayAsync(second.Id, ct);
         _ = ObserveEnd(actor);
-        return id;
     }
 
     ChannelWriter<Envelope>? Seat(string playerId, string matchId)
@@ -542,6 +783,7 @@ public sealed class GameCoordinator : IGameCoordinator
         if (IsAi(playerId)) return null;
         var presence = Require(playerId);
         presence.MatchId = matchId;
+        if (presence.DraftId == matchId) presence.DraftId = null;
         presence.QueueMode = null;
         presence.RoomCode = null;
         return presence.Sink;
@@ -570,8 +812,26 @@ public sealed class GameCoordinator : IGameCoordinator
             var presence = Require(playerId);
             presence.Sink = sink;
             match = presence.MatchId != null && _matches.TryGetValue(presence.MatchId, out var found) ? found : null;
+            if (match == null && presence.DraftId != null && _drafts.TryGetValue(presence.DraftId, out var draft))
+                SendPick(draft, draft.SeatOf(playerId));
         }
         if (match != null) await match.SubscribeAsync(playerId, sink, ct);
+    }
+
+    public async Task ShutdownAsync()
+    {
+        List<MatchActor> live;
+        lock (_gate)
+        {
+            foreach (var draftId in _drafts.Keys.ToList()) CancelDraft(draftId, MatchActor.ServerRestart, null);
+            live = _matches.Values.Where(match => !match.Finished).ToList();
+        }
+        foreach (var match in live)
+        {
+            try { await match.EndForShutdownAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2)); }
+            catch (Exception ex) { _logger.LogWarning(ex, "Match {MatchId} did not end cleanly at shutdown", match.Id); }
+        }
+        if (live.Count > 0) _logger.LogInformation("Ended {Count} live matches for shutdown; they will not be resumed.", live.Count);
     }
 
     async Task ObserveEnd(MatchActor actor)
@@ -594,7 +854,7 @@ public sealed class GameCoordinator : IGameCoordinator
     {
         int? afterA = null;
         int? afterB = null;
-        if (actor.Mode == "ranked")
+        if (actor.Mode == "ranked" && actor.EndReason != MatchActor.ServerRestart)
         {
             var left = await _players.FindAsync(actor.PlayerA);
             var right = await _players.FindAsync(actor.PlayerB);

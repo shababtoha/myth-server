@@ -29,6 +29,14 @@ public sealed class GodwovenClient : IAsyncDisposable
 
     public ChannelReader<Envelope> Events => _events.Reader;
 
+    /// <summary>
+    /// When the server opens a patron pick (match.v3.pick), answer at once with the suggested starter
+    /// pair. On by default so bots and smoke tests don't stall; turn it off to pick yourself.
+    /// </summary>
+    public bool AutoPickPatrons { get; set; } = true;
+
+    public const string PickEvent = "match.v3.pick";
+
     public IReadOnlyList<Envelope> History
     {
         get
@@ -118,6 +126,23 @@ public sealed class GodwovenClient : IAsyncDisposable
         }
     }
 
+    static V3PatronPicksPayload? StarterOf(Envelope envelope)
+    {
+        if (envelope.Payload is not { ValueKind: System.Text.Json.JsonValueKind.Object } payload) return null;
+        if (!payload.TryGetProperty("starter", out var starter) || starter.ValueKind != System.Text.Json.JsonValueKind.Object) return null;
+        return new V3PatronPicksPayload
+        {
+            Offense = starter.TryGetProperty("offense", out var o) ? o.GetString() : null,
+            Defense = starter.TryGetProperty("defense", out var d) ? d.GetString() : null
+        };
+    }
+
+    async Task PickQuietlyAsync(V3PatronPicksPayload picks, CancellationToken cancellationToken)
+    {
+        try { await SendAndWaitAsync(Envelope.Command(Msg.V3Patrons, picks), cancellationToken, null); }
+        catch (Exception) { }
+    }
+
     async Task ReceiveLoop(WebSocket socket, CancellationToken cancellationToken)
     {
         var buffer = new byte[8192];
@@ -145,6 +170,8 @@ public sealed class GodwovenClient : IAsyncDisposable
                     continue;
                 }
                 lock (_historyGate) _history.Add(envelope);
+                if (AutoPickPatrons && envelope.Type == PickEvent && envelope.Kind != "result" && StarterOf(envelope) is { } starter)
+                    _ = PickQuietlyAsync(starter, cancellationToken);
                 if ((envelope.Kind == "result" || envelope.Kind == "error") && envelope.Id != null && _pending.TryRemove(envelope.Id, out var waiter))
                     waiter.TrySetResult(envelope);
                 else

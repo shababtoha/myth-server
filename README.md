@@ -115,6 +115,7 @@ GitHub Actions runs the test suite, the image build, and the compose end-to-end 
 | `Server:DisconnectGraceSeconds` | 20 | How long a dropped match waits before a forfeit. `0` forfeits immediately. |
 | `Server:TurnTimeoutSeconds` | 25 | Seconds per input before the server times the seat out. `0` disables the clock. |
 | `Server:FriendTurnGraceMilliseconds` | 2000 | Silent extra time after each turn's deadline in friend matches. The clock shown to clients does not include it. |
+| `Server:PatronPickSeconds` | 30 | Time to pick two patron Gods before each match. A seat that doesn't pick gets its faction's starter pair. `0` skips the pick and uses the starter pairs. |
 | `Server:AiThinkMilliseconds` | 900 | The random AI's pause before each input. |
 | `Server:MatchRetentionSeconds` | 600 | How long a finished match can still be resumed. |
 | `Server:ShutdownDrainSeconds` | 8 | How long `/ready` stays failing while sockets close. |
