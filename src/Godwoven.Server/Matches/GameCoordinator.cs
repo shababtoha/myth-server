@@ -139,7 +139,7 @@ public sealed class GameCoordinator : IGameCoordinator
                 PlayerId = presence.Player.Id,
                 DisplayName = presence.Player.DisplayName,
                 Rating = presence.Player.Rating,
-                Protocol = Godwoven.Server.Transport.WireVersion.Current,
+                Protocol = Codec.Version,
                 HeartbeatSeconds = _options.HeartbeatIntervalSeconds,
                 MatchId = presence.MatchId ?? presence.DraftId,
                 RematchMatchId = presence.RematchId,

@@ -209,11 +209,12 @@ public sealed class GameGateway
                     outbound.TryWrite(Envelope.Error(null, Err.BadMessage, "The message is not a protocol envelope."));
                     continue;
                 }
-                if (envelope.V != WireVersion.Current)
+                // Version 2 added the patron pick, which a version 1 app cannot answer: tell it to update and close.
+                if (envelope.V != Codec.Version)
                 {
                     _metrics.CommandRejected(Err.UnsupportedVersion);
                     outbound.TryWrite(Envelope.Error(envelope.Id, Err.UnsupportedVersion,
-                        "This version of Godwoven is out of date. Please update the app to keep playing. (The server speaks protocol " + WireVersion.Current + "; the app sent " + envelope.V + ".)"));
+                        "This version of Godwoven is out of date. Please update the app to keep playing. (The server speaks protocol " + Codec.Version + "; the app sent " + envelope.V + ".)"));
                     outbound.TryWrite(Envelope.Event(Msg.SessionBye, new ByePayload { Reason = "unsupported-version" }));
                     return;
                 }
@@ -319,7 +320,6 @@ public sealed class GameGateway
     {
         await foreach (var envelope in outbound.ReadAllAsync(ct))
         {
-            envelope.V = WireVersion.Current;
             var bytes = Encoding.UTF8.GetBytes(Codec.Serialize(envelope));
             await socket.SendAsync(bytes, WebSocketMessageType.Text, true, ct);
             if (envelope.Type == Msg.SessionBye && socket.State == WebSocketState.Open)

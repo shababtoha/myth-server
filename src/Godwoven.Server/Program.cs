@@ -126,7 +126,7 @@ app.MapGet("/", (IOptions<ServerOptions> serverOptions) =>
     return Results.Json(new ServiceInfo
     {
         Service = "godwoven",
-        Protocol = Godwoven.Server.Transport.WireVersion.Current,
+        Protocol = Codec.Version,
         Websocket = "/ws",
         PublicBaseUrl = string.IsNullOrEmpty(publicBase) ? null : publicBase,
         WebsocketUrl = socketUrl

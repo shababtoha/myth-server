@@ -37,8 +37,8 @@ public sealed class GodwovenClient : IAsyncDisposable
 
     public const string PickEvent = "match.v3.pick";
 
-    /// <summary>The envelope version this client sends. Version 2 has the patron pick.</summary>
-    public const int ProtocolVersion = 2;
+    /// <summary>The envelope version this client sends (Yggdrasil's Protocol.Version). Version 2 has the patron pick.</summary>
+    public const int ProtocolVersion = Wire.Version;
 
     public IReadOnlyList<Envelope> History
     {
@@ -192,7 +192,6 @@ public sealed class GodwovenClient : IAsyncDisposable
     async Task SendAsync(Envelope envelope, CancellationToken cancellationToken)
     {
         if (_socket == null) return;
-        envelope.V = ProtocolVersion;
         var bytes = Encoding.UTF8.GetBytes(Wire.Serialize(envelope));
         await _send.WaitAsync(cancellationToken);
         try
