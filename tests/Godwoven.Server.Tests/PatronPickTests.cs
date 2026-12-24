@@ -147,6 +147,38 @@ public class PatronPickTests
     }
 
     [Fact]
+    public async Task A_resume_tells_the_player_the_opponent_has_picked()
+    {
+        await using var app = new GodwovenApp();
+        var (host, guest) = await FriendRoom(app, MythicCatalog.Norse, MythicCatalog.Roman);
+        await using var _h = host;
+        await using var _g = guest;
+        await WaitFor(guest, V3Msg.Pick);
+        var tyrLoki = MythicProtocol.StarterPatrons(MythicCatalog.Norse);
+        await host.CommandAsync(Msg.V3Patrons, tyrLoki);
+        await WaitFor(guest, V3Msg.Picked);
+        var before = guest.History.Count(item => item.Type == V3Msg.Picked);
+
+        var resumed = await guest.CommandAsync(Msg.SessionResume, new ResumeCommand { AfterSeq = 0 });
+        Assert.Equal("result", resumed.Kind);
+        for (var i = 0; i < 100 && guest.History.Count(item => item.Type == V3Msg.Picked) == before; i++) await Task.Delay(20);
+        var again = guest.History.Last(item => item.Type == V3Msg.Picked);
+        Assert.Equal(before + 1, guest.History.Count(item => item.Type == V3Msg.Picked));
+        Assert.Equal("a", WireRead.String(again.Payload, "seat"));
+        Assert.Equal(new[] { true, false }, again.Payload!.Value.GetProperty("picked").EnumerateArray().Select(x => x.GetBoolean()));
+        var raw = again.Payload!.Value.GetRawText();
+        Assert.DoesNotContain(MythicCatalog.Norse, raw);
+        Assert.DoesNotContain(tyrLoki.Offense!, raw);
+        Assert.DoesNotContain(tyrLoki.Defense!, raw);
+
+        // Nobody has picked for the guest yet, so a resume by the host sends no extra update.
+        var hostBefore = host.History.Count(item => item.Type == V3Msg.Picked);
+        await host.CommandAsync(Msg.SessionResume, new ResumeCommand { AfterSeq = 0 });
+        await Task.Delay(200);
+        Assert.Equal(hostBefore, host.History.Count(item => item.Type == V3Msg.Picked));
+    }
+
+    [Fact]
     public async Task The_ai_picks_its_own_patrons_and_favoured_gods_stay_hidden()
     {
         await using var app = new GodwovenApp();

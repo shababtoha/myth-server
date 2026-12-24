@@ -1,6 +1,6 @@
 # Godwoven protocol
 
-Version **1**. Transport is a WebSocket of UTF-8 JSON text frames. The server is authoritative: a client sends intents, and the server answers with results and a sequenced event log. A client never sends board state, and the server never applies a client's claim about power, energy, lanes, or glory.
+Version **2**. Transport is a WebSocket of UTF-8 JSON text frames. The server is authoritative: a client sends intents, and the server answers with results and a sequenced event log. A client never sends board state, and the server never applies a client's claim about power, energy, lanes, or glory.
 
 The shared C# shapes live in `Yggdrasil.Protocol` (`external/yggdrasil`). This document is the contract a Unity client can implement against. Read a payload with `Envelope.ReadPayload<T>()`.
 
@@ -47,7 +47,7 @@ Rules:
 | Code | Meaning |
 | --- | --- |
 | `BAD_MESSAGE` | The frame is not an envelope, is not text, is too large, or a command has no id. |
-| `UNSUPPORTED_VERSION` | `v` is not 1. |
+| `UNSUPPORTED_VERSION` | `v` is not 2. |
 | `UNAUTHORIZED` | Missing or invalid token, or a command arrived before hello. |
 | `RATE_LIMITED` | The connection exceeded its token bucket. |
 | `PAYLOAD_INVALID` | A field is the wrong shape. `lane` must be `offense` or `defense`. `match.lane` `engineLane` must be `0` or `1`. |
@@ -246,7 +246,7 @@ While the pick is open, `match.v3.play`, `match.v3.choose` and `match.v3.pass` a
 { "matchId": "…", "reason": "left", "seat": "a" }
 ```
 
-`reason` is `left`, `server_restart`, or `start_failed` (the server could not start the match after the pick; both players are free again). Dropping the socket does not cancel the pick: reconnect and `session.resume` (or reconnect with the token) and `match.v3.pick` is sent again. If you are still away when the pick ends, the match starts with your starter pair and the usual disconnect grace.
+`reason` is `left`, `server_restart`, or `start_failed` (the server could not start the match after the pick; both players are free again). Dropping the socket does not cancel the pick: reconnect and `session.resume` (or reconnect with the token) and `match.v3.pick` is sent again, followed by `match.v3.picked` if the opponent has already picked (it still says only who has picked). If you are still away when the pick ends, the match starts with your starter pair and the usual disconnect grace.
 
 ### Start
 

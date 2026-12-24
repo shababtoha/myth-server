@@ -503,6 +503,7 @@ public sealed class GameCoordinator : IGameCoordinator
                 var seat = draft.SeatOf(playerId);
                 var pick = PickPayload(draft, seat);
                 sink.TryWrite(V3Wire.Event(V3Msg.Pick, V3Wire.Element(pick), null, draft.Id));
+                ResendOpponentPicked(draft, seat);
                 return V3Wire.Result(id, Msg.SessionResume, V3Wire.Element(new V3ResumeResult
                 {
                     MatchId = draft.Id,
@@ -723,6 +724,23 @@ public sealed class GameCoordinator : IGameCoordinator
     void SendPick(PatronDraft draft, int seat) =>
         SendTo(draft.Player(seat).Id, V3Wire.Event(V3Msg.Pick, V3Wire.Element(PickPayload(draft, seat)), null, draft.Id));
 
+    /// <summary>
+    /// After a reconnect, tells this seat whether the opponent has already picked, with the same
+    /// match.v3.picked update it missed. It says only that, never the opponent's faction or Gods.
+    /// </summary>
+    void ResendOpponentPicked(PatronDraft draft, int seat)
+    {
+        var opponent = 1 - seat;
+        if (draft.Picks[opponent] == null) return;
+        SendTo(draft.Player(seat).Id, V3Wire.Event(V3Msg.Picked, V3Wire.Element(new V3PickedPayload
+        {
+            MatchId = draft.Id,
+            Seat = V3Wire.SeatName(opponent),
+            SeatIndex = opponent,
+            Picked = new[] { draft.Picks[0] != null, draft.Picks[1] != null }
+        }), null, draft.Id));
+    }
+
     V3PickPayload PickPayload(PatronDraft draft, int seat)
     {
         var faction = draft.Factions[seat];
@@ -850,7 +868,10 @@ public sealed class GameCoordinator : IGameCoordinator
             presence.Sink = sink;
             match = presence.MatchId != null && _matches.TryGetValue(presence.MatchId, out var found) ? found : null;
             if (match == null && presence.DraftId != null && _drafts.TryGetValue(presence.DraftId, out var draft))
+            {
                 SendPick(draft, draft.SeatOf(playerId));
+                ResendOpponentPicked(draft, draft.SeatOf(playerId));
+            }
         }
         if (match != null) await match.SubscribeAsync(playerId, sink, ct);
     }
