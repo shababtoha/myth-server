@@ -381,6 +381,7 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         await using var bryn = await Connect(host, await GodwovenClient.GuestAsync(http, "Bryn"));
         await aria.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         await bryn.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        await WaitFor(aria.Client, V3Msg.Started, TimeSpan.FromSeconds(10));
         Assert.Equal("result", (await aria.Client.CommandAsync(Msg.MatchForfeit, new EmptyPayload())).Kind);
         await WaitFor(bryn.Client, Msg.RematchTimeout, TimeSpan.FromSeconds(5));
         var timedOut = bryn.Client.History.Last(item => item.Type == Msg.RematchTimeout);
@@ -399,6 +400,7 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         await aria.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         var matched = await bryn.Client.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
         var firstId = WireRead.String(matched.Payload, "matchId");
+        await WaitFor(aria.Client, V3Msg.Started, TimeSpan.FromSeconds(10));
         Assert.Equal("result", (await aria.Client.CommandAsync(Msg.MatchConcede, new EmptyPayload())).Kind);
         await WaitFor(bryn.Client, Msg.GameOver, TimeSpan.FromSeconds(10));
 
@@ -406,6 +408,9 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
         var again = await bryn.Client.CommandAsync(Msg.MatchRematch, new EmptyPayload());
         var secondId = WireRead.String(again.Payload, "matchId");
         Assert.NotEqual(firstId, secondId);
+        // The rematch opens a new patron pick first; leave once its match has started.
+        for (var i = 0; i < 100 && !bryn.Client.History.Any(item => item.Type == V3Msg.Started && item.MatchId == secondId); i++)
+            await Task.Delay(50);
         Assert.Equal("result", (await bryn.Client.CommandAsync(Msg.MatchLeave, new EmptyPayload())).Kind);
         Envelope? left = null;
         for (var i = 0; i < 50 && left == null; i++)
