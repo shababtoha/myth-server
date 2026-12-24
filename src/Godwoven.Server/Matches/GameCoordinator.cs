@@ -139,7 +139,7 @@ public sealed class GameCoordinator : IGameCoordinator
                 PlayerId = presence.Player.Id,
                 DisplayName = presence.Player.DisplayName,
                 Rating = presence.Player.Rating,
-                Protocol = Codec.Version,
+                Protocol = Godwoven.Server.Transport.WireVersion.Current,
                 HeartbeatSeconds = _options.HeartbeatIntervalSeconds,
                 MatchId = presence.MatchId ?? presence.DraftId,
                 RematchMatchId = presence.RematchId,
@@ -581,7 +581,7 @@ public sealed class GameCoordinator : IGameCoordinator
                         SendPick(draft, seat);
             _metrics.QueueDepth(_matchmaker.Count());
         }
-        if (complete) await BeginMatchAsync(draft, ct);
+        if (complete) await StartOrReleaseAsync(draft, ct);
         else _ = ExpireDraftAsync(draft);
         return id;
     }
@@ -617,7 +617,8 @@ public sealed class GameCoordinator : IGameCoordinator
             for (var other = 0; other < 2; other++)
                 SendTo(draft.Player(other).Id, V3Wire.Event(V3Msg.Picked, V3Wire.Element(picked), null, draft.Id));
         }
-        if (complete) await BeginMatchAsync(draft, ct);
+        if (complete && !await StartOrReleaseAsync(draft, ct))
+            return Envelope.Error(id, Err.Phase, "The match could not start. You are free to queue again.", draft.Id);
         return Envelope.Result(id, Msg.V3Patrons, new AcceptedPayload { Accepted = true }, draft.Id);
     }
 
@@ -639,9 +640,44 @@ public sealed class GameCoordinator : IGameCoordinator
             FillStarters(draft);
             Close(draft);
         }
-        try { await BeginMatchAsync(draft, CancellationToken.None); }
-        catch (Exception ex) { _logger.LogError(ex, "Match {MatchId} could not start after the patron pick", draft.Id); }
+        await StartOrReleaseAsync(draft, CancellationToken.None);
     }
+
+    /// <summary>
+    /// Starts the match of a closed pick. If that fails, both players are released from the pick and
+    /// told with match.v3.pick_cancelled (reason "start_failed"), so neither is stuck in it.
+    /// </summary>
+    async Task<bool> StartOrReleaseAsync(PatronDraft draft, CancellationToken ct)
+    {
+        try
+        {
+            await BeginMatchAsync(draft, ct);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Match {MatchId} could not start after the patron pick; releasing both players", draft.Id);
+            lock (_gate)
+            {
+                _matches.Remove(draft.Id);
+                var payload = V3Wire.Element(new V3PickCancelledPayload { MatchId = draft.Id, Reason = StartFailed });
+                for (var seat = 0; seat < 2; seat++)
+                {
+                    var playerId = draft.Player(seat).Id;
+                    if (!_presence.TryGetValue(playerId, out var presence)) continue;
+                    if (presence.DraftId == draft.Id) presence.DraftId = null;
+                    if (presence.MatchId == draft.Id) presence.MatchId = null;
+                    SendTo(playerId, V3Wire.Event(V3Msg.PickCancelled, payload, null, draft.Id));
+                }
+            }
+            return false;
+        }
+    }
+
+    public const string StartFailed = "start_failed";
+
+    /// <summary>Test hook, never set in production: return true for a match id to make its start fail.</summary>
+    public Func<string, bool>? FailStartForTest { get; set; }
 
     /// <summary>A seat that has not picked gets its faction's starter pair.</summary>
     static void FillStarters(PatronDraft draft)
@@ -717,6 +753,7 @@ public sealed class GameCoordinator : IGameCoordinator
 
     async Task BeginMatchAsync(PatronDraft draft, CancellationToken ct)
     {
+        if (FailStartForTest?.Invoke(draft.Id) == true) throw new InvalidOperationException("Match start failed (test).");
         ChannelWriter<Envelope>? sinkA;
         ChannelWriter<Envelope>? sinkB;
         var id = draft.Id;
@@ -826,11 +863,12 @@ public sealed class GameCoordinator : IGameCoordinator
             foreach (var draftId in _drafts.Keys.ToList()) CancelDraft(draftId, MatchActor.ServerRestart, null);
             live = _matches.Values.Where(match => !match.Finished).ToList();
         }
-        foreach (var match in live)
+        // Each match has its own loop, so end them all at once.
+        await Task.WhenAll(live.Select(async match =>
         {
             try { await match.EndForShutdownAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2)); }
             catch (Exception ex) { _logger.LogWarning(ex, "Match {MatchId} did not end cleanly at shutdown", match.Id); }
-        }
+        }));
         if (live.Count > 0) _logger.LogInformation("Ended {Count} live matches for shutdown; they will not be resumed.", live.Count);
     }
 

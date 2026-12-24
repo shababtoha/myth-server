@@ -139,7 +139,7 @@ public static class V3Wire
 
     public static Envelope Event(string type, JsonElement payload, long? seq, string? matchId) => new()
     {
-        V = Yggdrasil.Protocol.Protocol.Version,
+        V = Godwoven.Server.Transport.WireVersion.Current,
         Kind = Kind.Event,
         Type = type,
         Seq = seq,
@@ -149,7 +149,7 @@ public static class V3Wire
 
     public static Envelope Result(string id, string type, JsonElement payload, string? matchId) => new()
     {
-        V = Yggdrasil.Protocol.Protocol.Version,
+        V = Godwoven.Server.Transport.WireVersion.Current,
         Kind = Kind.Result,
         Type = type,
         Id = id,

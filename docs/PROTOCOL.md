@@ -10,7 +10,7 @@ Every frame is one JSON object:
 
 | Field | Type | When |
 | --- | --- | --- |
-| `v` | number | Always `1`. Any other value is `UNSUPPORTED_VERSION`. |
+| `v` | number | Always `2`. A command with any other value gets `UNSUPPORTED_VERSION` (its message asks the player to update the app), then `session.bye` with reason `unsupported-version`, and the socket closes. Version 2 added the [patron pick](#patron-pick); a version 1 app cannot answer it. Every server envelope carries `v: 2`. |
 | `kind` | string | `command` (client to server), `result`, `event`, or `error`. |
 | `type` | string | Message name, for example `match.play`. |
 | `id` | string | Required on commands. Results and errors copy it. Events omit it. |
@@ -19,19 +19,19 @@ Every frame is one JSON object:
 | `payload` | object | Type-specific body. Null fields are omitted. |
 
 ```json
-{ "v": 1, "kind": "command", "type": "match.play", "id": "8f1c", "payload": { "cardId": "RM01", "lane": "offense", "index": 0 } }
+{ "v": 2, "kind": "command", "type": "match.play", "id": "8f1c", "payload": { "cardId": "RM01", "lane": "offense", "index": 0 } }
 ```
 
 ```json
-{ "v": 1, "kind": "result", "type": "match.play", "id": "8f1c", "matchId": "ab12", "payload": { "accepted": true } }
+{ "v": 2, "kind": "result", "type": "match.play", "id": "8f1c", "matchId": "ab12", "payload": { "accepted": true } }
 ```
 
 ```json
-{ "v": 1, "kind": "event", "type": "match.card_played", "seq": 11, "matchId": "ab12", "payload": { "seat": "a", "cardId": "RM01" } }
+{ "v": 2, "kind": "event", "type": "match.card_played", "seq": 11, "matchId": "ab12", "payload": { "seat": "a", "cardId": "RM01" } }
 ```
 
 ```json
-{ "v": 1, "kind": "error", "type": "error", "id": "8f1c", "payload": { "code": "NOT_YOUR_TURN", "message": "It is not your turn." } }
+{ "v": 2, "kind": "error", "type": "error", "id": "8f1c", "payload": { "code": "NOT_YOUR_TURN", "message": "It is not your turn." } }
 ```
 
 Rules:
@@ -126,7 +126,7 @@ Client flow:
   "playerId": "…",
   "displayName": "Aria",
   "rating": 1000,
-  "protocol": 1,
+  "protocol": 2,
   "heartbeatSeconds": 10,
   "matchId": null,
   "rematchMatchId": null,
@@ -246,7 +246,7 @@ While the pick is open, `match.v3.play`, `match.v3.choose` and `match.v3.pass` a
 { "matchId": "…", "reason": "left", "seat": "a" }
 ```
 
-`reason` is `left` or `server_restart`. Dropping the socket does not cancel the pick: reconnect and `session.resume` (or reconnect with the token) and `match.v3.pick` is sent again. If you are still away when the pick ends, the match starts with your starter pair and the usual disconnect grace.
+`reason` is `left`, `server_restart`, or `start_failed` (the server could not start the match after the pick; both players are free again). Dropping the socket does not cancel the pick: reconnect and `session.resume` (or reconnect with the token) and `match.v3.pick` is sent again. If you are still away when the pick ends, the match starts with your starter pair and the usual disconnect grace.
 
 ### Start
 
@@ -381,7 +381,7 @@ Leaving the queue is immediate. Friend rooms that have not started are left imme
   "state": { },
   "clock": { "seatToAct": 1, "seconds": 25, "deadline": "…", "actionIndex": 17 },
   "events": [
-    { "v": 1, "kind": "event", "type": "match.v3.resolved", "seq": 13, "matchId": "…", "payload": { } }
+    { "v": 2, "kind": "event", "type": "match.v3.resolved", "seq": 13, "matchId": "…", "payload": { } }
   ]
 }
 ```
@@ -398,7 +398,7 @@ Welcome's `matchId` tells the client that a resume is required. Until resume, th
 
 | Method | Path | Body |
 | --- | --- | --- |
-| `GET` | `/` | `{ "service": "godwoven", "protocol": 1, "websocket": "/ws" }` |
+| `GET` | `/` | `{ "service": "godwoven", "protocol": 2, "websocket": "/ws" }` |
 | `GET` | `/health` | `{ "status": "ok" }` |
 | `GET` | `/ready` | `{ "status": "ready" }`, or 503 `{ "status": "draining" }` while shutting down |
 | `GET` | `/metrics` | Prometheus text. Counters also sit on the `Godwoven.Server` meter. Needs `Authorization: Bearer <Server:MetricsToken>` when that is set. Otherwise only loopback callers get it, and everyone else gets 403. Clients never call it. |

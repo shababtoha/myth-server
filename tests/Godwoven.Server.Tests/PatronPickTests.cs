@@ -207,6 +207,45 @@ public class PatronPickTests
         Assert.Equal(MatchActor.ServerRestart, WireRead.String(cancelled.Payload, "reason"));
     }
 
+    [Fact]
+    public async Task A_match_that_fails_to_start_releases_both_players()
+    {
+        await using var app = new GodwovenApp();
+        var coordinator = (GameCoordinator)app.Services.GetRequiredService<IGameCoordinator>();
+        coordinator.FailStartForTest = _ => true;
+        var (host, guest) = await FriendRoom(app, MythicCatalog.Greek, MythicCatalog.Norse);
+        await using var _h = host;
+        await using var _g = guest;
+        await WaitFor(host, V3Msg.Pick);
+        await host.CommandAsync(Msg.V3Patrons, MythicProtocol.StarterPatrons(MythicCatalog.Greek));
+        var last = await guest.CommandAsync(Msg.V3Patrons, MythicProtocol.StarterPatrons(MythicCatalog.Norse));
+        Assert.Equal("error", last.Kind);
+        var cancelled = await WaitFor(host, V3Msg.PickCancelled);
+        Assert.Equal(GameCoordinator.StartFailed, WireRead.String(cancelled.Payload, "reason"));
+        coordinator.FailStartForTest = null;
+        Assert.True(WireRead.Bool((await host.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" })).Payload, "queued"));
+        var paired = await guest.CommandAsync(Msg.QueueJoin, new QueueJoinPayload { Mode = "casual" });
+        Assert.False(string.IsNullOrEmpty(WireRead.String(paired.Payload, "matchId")));
+    }
+
+    [Fact]
+    public async Task An_old_app_is_told_to_update()
+    {
+        await using var app = new GodwovenApp();
+        var http = app.CreateClient();
+        await using var old = await Connect(app, http, "Oldie", autoPick: true);
+        var socketField = typeof(GodwovenClient).GetField("_socket", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var socket = (System.Net.WebSockets.WebSocket)socketField.GetValue(old)!;
+        var bytes = System.Text.Encoding.UTF8.GetBytes("{\"v\":1,\"kind\":\"command\",\"type\":\"session.ping\",\"id\":\"old-1\",\"payload\":{}}");
+        await socket.SendAsync(bytes, System.Net.WebSockets.WebSocketMessageType.Text, true, CancellationToken.None);
+        var refused = await WaitFor(old, "error");
+        Assert.Equal(Err.UnsupportedVersion, WireRead.String(refused.Payload, "code"));
+        Assert.Contains("update", WireRead.String(refused.Payload, "message"));
+        var bye = await WaitFor(old, Msg.SessionBye);
+        Assert.Equal("unsupported-version", WireRead.String(bye.Payload, "reason"));
+        Assert.All(old.History, item => Assert.Equal(GodwovenClient.ProtocolVersion, item.V));
+    }
+
     static async Task<(GodwovenClient Host, GodwovenClient Guest)> FriendRoom(GodwovenApp app, string? hostFaction, string? guestFaction)
     {
         var http = app.CreateClient();
@@ -221,7 +260,7 @@ public class PatronPickTests
 
     static Envelope Command(string type, string json) => new()
     {
-        V = Yggdrasil.Protocol.Protocol.Version,
+        V = GodwovenClient.ProtocolVersion,
         Kind = Kind.Command,
         Type = type,
         Id = Guid.NewGuid().ToString("N"),
