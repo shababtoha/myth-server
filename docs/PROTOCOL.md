@@ -63,7 +63,7 @@ Rules:
 | `NOT_HOST` | Only the host can start the room. |
 | `UNKNOWN_TYPE` | The server does not understand `type`. |
 | `DRAINING` | The process is shutting down and is not accepting new play. |
-| `DECK_INVALID` | The deck breaks a deck rule. `message` is the rule, ready to show, such as "Too many Gods: at most 3 besides the patrons (this deck has 4).". |
+| `DECK_INVALID` | The deck breaks a deck rule. `message` is the rule, ready to show, such as "Too many Gods: at most 2 besides the patrons (this deck has 3).". |
 | `DECK_NOT_FOUND` | You have no saved deck with that id. |
 | `DECK_LIMIT` | You already keep the most decks allowed (`rules.maxDecks`). |
 | `CARD_NOT_OWNED` | The deck holds a card you don't own. Not sent yet: every card is owned until there is a collection. |
@@ -223,14 +223,14 @@ All four are commands with a result, sent at any time, also during a match.
     }
   ],
   "rules": {
-    "deckSize": 15, "maxGods": 3, "maxHeroes": 5, "maxHumans": 10, "minMortals": 5,
+    "deckSize": 15, "minGods": 0, "maxGods": 2, "maxHeroes": 5, "maxHumans": 10, "minMortals": 5,
     "humanCopies": 2, "heroCopies": 1, "godCopies": 1, "openingHand": 5,
     "maxDecks": 12, "maxNameLength": 32
   }
 }
 ```
 
-Decks are oldest first. `maxGods`, `maxHeroes` and `maxHumans` are absent when that limit is off; `maxGods` counts Gods besides the two patrons. `minMortals` is the fewest Humans and Heroes together. `valid` is false, with the reason in `problem`, while a deck is unfinished or when it no longer meets the current rules. Only a valid deck can be brought to a match; picking any other gets `DECK_INVALID` with the same reason.
+Decks are oldest first. `maxGods`, `maxHeroes` and `maxHumans` are absent when that limit is off; `maxGods` counts Gods besides the two patrons, and `minGods` is the fewest such Gods a deck needs (0: no minimum). `minMortals` is the fewest Humans and Heroes together. `valid` is false, with the reason in `problem`, while a deck is unfinished or when it no longer meets the current rules. Only a valid deck can be brought to a match; picking any other gets `DECK_INVALID` with the same reason.
 
 `deck.save` `{ "id"?, "name", "faction"?, "offense"?, "defense"?, "cards" }` → `{ "deck": { … } }`. Without `id` it makes a new deck; with one it replaces that deck (edit). An unfinished deck can be saved: patrons may be left out, and the cards need not meet the rules yet; the result shows `valid: false` and the `problem`. `faction` is needed only when no patron or card says it (an empty deck). Refused: `DECK_INVALID` for more than `deckSize` cards, an unknown card or token, or a patron that is not a God; `DECK_LIMIT`; `DECK_NOT_FOUND` for an id you don't have; `PAYLOAD_INVALID` for an empty name, a name over `maxNameLength` characters, a name with control characters, an unknown `faction`, or an empty deck with no `faction`. Names are trimmed.
 
@@ -264,7 +264,7 @@ Every match (queue, friend room, against the AI, and rematches) starts with a bl
    }
    ```
 
-   `gods` are every God of your faction. `starter` is the pair you get if you don't pick in time: Greek Athena / Zeus, Norse Tyr / Loki, Roman Jupiter / Neptune (Offense / Defense). `current` is your own pick so far, if any; it appears when the pick is sent again after a reconnect or a resume.
+   `gods` are every God of your faction. `starter` is the pair you get if you don't pick in time: Greek Athena / Zeus, Norse Hel / Baldr, Roman Jupiter / Neptune (Offense / Defense). `current` is your own pick so far, if any; it appears when the pick is sent again after a reconnect or a resume.
 
 2. Send `match.v3.patrons` with `V3PatronPicksPayload`:
 
@@ -320,7 +320,7 @@ After `queue.matched` or `room.started`, each seat receives, in order and with `
 
 `patrons` are `[Offense lane, Defense lane]`. This is the first message that shows the other seat's faction and patrons.
 
-Nothing else is needed before the first input. Each player uses a starter deck (two of each Human, one of each Hero) and the patrons from the pick.
+Nothing else is needed before the first input. Each player uses the deck from the pick: a saved or sent deck, or else the faction's starter deck from the rules package (the balance team's 15 cards for the starter patrons), with the patrons from the pick.
 
 Each seat in `V3StateView.seats` has `patrons` (same order), `pantheonCount` (the Gods of that seat's deck not yet given, kept aside face down), `favoursReceived` and `favoursLeft`; the other seat sees `pantheonCount` and `favoursLeft` as `-1`. There is no God reserve: a round loser gets a random God from its pantheon into hand (Divine Favour), and a deck with no Gods gets none. The `DivineFavour` event goes to both seats, but only its owner sees which God: for the other seat `cardId` and `cardIds` are left out, `cardInstanceId` is `-1` and `text` is the public line. `PatronPassive` events mark a patron's passive firing.
 

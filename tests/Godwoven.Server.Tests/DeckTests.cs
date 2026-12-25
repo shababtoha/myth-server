@@ -81,6 +81,7 @@ public class DeckTests
         var rules = empty.Payload!.Value.GetProperty("rules");
         Assert.Equal(MythicDeckRules.Default.DeckSize, rules.GetProperty("deckSize").GetInt32());
         Assert.Equal(MythicDeckRules.Default.MaxGods, rules.GetProperty("maxGods").GetInt32());
+        Assert.Equal(MythicDeckRules.Default.MinGods, rules.GetProperty("minGods").GetInt32());
         Assert.Equal(MythicDeckRules.Default.MaxHeroes, rules.GetProperty("maxHeroes").GetInt32());
         Assert.Equal(MythicDeckRules.Default.MaxHumans, rules.GetProperty("maxHumans").GetInt32());
         Assert.Equal(2, rules.GetProperty("maxDecks").GetInt32());

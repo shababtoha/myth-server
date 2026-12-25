@@ -32,6 +32,7 @@ public static class DeckErr
 public sealed class DeckRulesView
 {
     public int? DeckSize { get; set; }
+    public int MinGods { get; set; }
     public int? MaxGods { get; set; }
     public int? MaxHeroes { get; set; }
     public int? MaxHumans { get; set; }
@@ -335,6 +336,7 @@ public sealed class DeckService
         return new DeckRulesView
         {
             DeckSize = rules.DeckSize,
+            MinGods = rules.MinGods,
             MaxGods = rules.MaxGods,
             MaxHeroes = rules.MaxHeroes,
             MaxHumans = rules.MaxHumans,

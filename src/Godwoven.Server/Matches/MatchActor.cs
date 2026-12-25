@@ -419,6 +419,7 @@ public sealed class MatchActor
         humanCopies = rules.HumanCopies,
         heroCopies = rules.HeroCopies,
         godCopies = rules.GodCopies,
+        minGods = rules.MinGods,
         maxGods = rules.MaxGods,
         maxHeroes = rules.MaxHeroes,
         maxHumans = rules.MaxHumans,
