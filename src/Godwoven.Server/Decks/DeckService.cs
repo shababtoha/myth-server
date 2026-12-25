@@ -139,6 +139,8 @@ public sealed class DeckService
     readonly ICardCollection _collection;
     readonly IClock _clock;
     readonly ServerOptions _options;
+    /// <summary>One save at a time per player, so two creates sent together can't both pass the deck slot check.</summary>
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _saving = new(StringComparer.Ordinal);
 
     public DeckService(IDeckRepository decks, ICardCollection collection, IClock clock, IOptions<ServerOptions> options)
     {
@@ -160,7 +162,7 @@ public sealed class DeckService
             return type switch
             {
                 DeckMsg.List => await ListAsync(playerId, id, ct),
-                DeckMsg.Save => await SaveAsync(playerId, id, Read(payload, DeckJsonContext.Default.DeckSaveCommand), ct),
+                DeckMsg.Save => await OneAtATimeAsync(playerId, () => SaveAsync(playerId, id, Read(payload, DeckJsonContext.Default.DeckSaveCommand), ct), ct),
                 DeckMsg.Rename => await RenameAsync(playerId, id, Read(payload, DeckJsonContext.Default.DeckRenameCommand), ct),
                 DeckMsg.Delete => await DeleteAsync(playerId, id, Read(payload, DeckJsonContext.Default.DeckIdCommand), ct),
                 _ => Envelope.Error(id, Err.UnknownType, "Unknown message type " + type + ".")
@@ -170,6 +172,14 @@ public sealed class DeckService
         {
             return Envelope.Error(id, Err.Payload, type + " has a payload of the wrong shape.");
         }
+    }
+
+    async Task<Envelope> OneAtATimeAsync(string playerId, Func<Task<Envelope>> work, CancellationToken ct)
+    {
+        var gate = _saving.GetOrAdd(playerId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try { return await work(); }
+        finally { gate.Release(); }
     }
 
     async Task<Envelope> ListAsync(string playerId, string id, CancellationToken ct)
@@ -357,13 +367,27 @@ public sealed class DeckService
         return error == null;
     }
 
+    /// <summary>
+    /// Why a saved deck can't be played now, or null. Never throws: a card id the catalogue no longer has
+    /// (a card removed in an update) is reported as the deck's problem, so the rest of the list still loads.
+    /// </summary>
+    static string? Problem(DeckRecord deck)
+    {
+        if (deck.Offense.Length == 0 || deck.Defense.Length == 0) return "Pick a patron God for each lane.";
+        foreach (var patron in new[] { deck.Offense, deck.Defense })
+        {
+            if (!MythicCatalog.TryGet(patron, out var god) || !god.IsGod) return patron + " is no longer a God you can pick. Choose another patron.";
+            if (god.Faction != deck.Faction) return god.Name + " is " + god.Faction + "; this deck is " + deck.Faction + ".";
+        }
+        foreach (var cardId in deck.Cards)
+            if (!MythicCatalog.TryGet(cardId, out _)) return cardId + " is no longer in the game. Remove it from the deck.";
+        try { return MythicDecks.CheckDeck(deck.Cards, new[] { deck.Offense, deck.Defense }, Rules); }
+        catch (Exception ex) when (ex is KeyNotFoundException or ArgumentException) { return "This deck can't be checked. Edit it and save it again."; }
+    }
+
     static DeckView View(DeckRecord deck)
     {
-        var problem = deck.Offense.Length == 0 || deck.Defense.Length == 0
-            ? "Pick a patron God for each lane."
-            : MythicCatalog.Get(deck.Offense).Faction != deck.Faction
-                ? MythicCatalog.Get(deck.Offense).Name + " is " + MythicCatalog.Get(deck.Offense).Faction + "; this deck is " + deck.Faction + "."
-                : MythicDecks.CheckDeck(deck.Cards, new[] { deck.Offense, deck.Defense }, Rules);
+        var problem = Problem(deck);
         var (gods, heroes, humans) = MythicDecks.CountDeck(deck.Cards);
         return new DeckView
         {

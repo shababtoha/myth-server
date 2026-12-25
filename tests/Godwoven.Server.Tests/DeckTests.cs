@@ -124,6 +124,42 @@ public class DeckTests
     }
 
     [Fact]
+    public async Task A_card_removed_from_the_game_flags_its_deck_and_the_list_still_loads()
+    {
+        await using var app = new DeckApp();
+        await using var player = await Player(app, "Dana");
+        var (patrons, cards) = LegalDeck(MythicCatalog.Greek);
+        var good = await Send(player, DeckMsg.Save, SaveBody(null, "Good", patrons, cards));
+        var playerId = player.History.First(e => e.Type == Msg.SessionWelcome).ReadPayload<WelcomePayload>()!.PlayerId!;
+        var now = DateTimeOffset.UtcNow.AddMinutes(1);
+        await app.Services.GetRequiredService<Godwoven.Server.Stores.IDeckRepository>().SaveAsync(new Godwoven.Server.Stores.DeckRecord
+        {
+            Id = "old", PlayerId = playerId, Name = "Old", Faction = MythicCatalog.Greek,
+            Offense = "GR99", Defense = patrons[1], Cards = cards.Take(14).Append("GR98").ToList(), CreatedAt = now, UpdatedAt = now
+        });
+
+        var list = await Send(player, DeckMsg.List, new { });
+        Assert.Equal("result", list.Kind);
+        var decks = list.Payload!.Value.GetProperty("decks").EnumerateArray().ToList();
+        Assert.Equal(2, decks.Count);
+        Assert.True(decks[0].GetProperty("valid").GetBoolean());
+        Assert.False(decks[1].GetProperty("valid").GetBoolean());
+        Assert.Contains("GR99", decks[1].GetProperty("problem").GetString());
+    }
+
+    [Fact]
+    public async Task Creates_sent_together_never_pass_the_deck_slots()
+    {
+        await using var app = new DeckApp();
+        await using var player = await Player(app, "Dana");
+        var (patrons, cards) = LegalDeck(MythicCatalog.Greek);
+        var replies = await Task.WhenAll(Enumerable.Range(0, 6).Select(i => Send(player, DeckMsg.Save, SaveBody(null, "Deck " + i, patrons, cards))));
+        Assert.Equal(2, replies.Count(r => r.Kind == "result"));
+        Assert.Equal(4, replies.Count(r => r.Kind == "error" && Code(r) == DeckErr.Limit));
+        Assert.Equal(2, (await Send(player, DeckMsg.List, new { })).Payload!.Value.GetProperty("decks").GetArrayLength());
+    }
+
+    [Fact]
     public async Task Unfinished_decks_are_saved_with_their_problem_and_cannot_be_played()
     {
         await using var app = new DeckApp();
