@@ -181,6 +181,8 @@ public class DeckTests
         }
         var guestView = (await WaitFor(guest, Msg.V3State)).ReadPayload<V3StateView>()!.Seats![0];
         Assert.True(guestView.Hand == null || guestView.Hand.Length == 0, "the guest must not see the host's hand");
+        Assert.Equal(-1, guestView.PantheonCount);
+        Assert.Equal(-1, guestView.FavoursLeft);
 
         // The private audit keeps what a replay needs: the deck, its Gods and the deck rules.
         var opening = app.Journal.Events.First(e => e.Type == V3Msg.Started);
@@ -188,7 +190,9 @@ public class DeckTests
         var seat = audit.RootElement.GetProperty("seats")[0];
         Assert.Equal(deckId, seat.GetProperty("deckId").GetString());
         Assert.Equal(deckGods, seat.GetProperty("deckGods").EnumerateArray().Select(x => x.GetString()));
-        Assert.Equal(JsonValueKind.Null, audit.RootElement.GetProperty("seats")[1].GetProperty("deckGods").ValueKind);
+        // The seat without a deck plays the fixed starter deck, whose Gods are recorded too.
+        var starter = MythicDecks.StarterSeat(MythicDecks.StarterPatrons(MythicCatalog.Norse).ToList());
+        Assert.Equal(starter.DeckGods, audit.RootElement.GetProperty("seats")[1].GetProperty("deckGods").EnumerateArray().Select(x => x.GetString()));
         Assert.Equal(MythicDeckRules.Default.MaxGods, audit.RootElement.GetProperty("deckRules").GetProperty("maxGods").GetInt32());
         await host.CommandAsync(Msg.MatchConcede, new EmptyPayload());
     }

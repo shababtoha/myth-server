@@ -63,7 +63,7 @@ public class PatronPickTests
         var state = (await WaitFor(host, Msg.V3State)).ReadPayload<V3StateView>()!;
         Assert.Equal(hostGods, state.Seats![0].Patrons);
         Assert.Equal(guestGods, state.Seats![1].Patrons);
-        Assert.Equal(MythicCatalog.Gods(MythicCatalog.Greek).Count - 2, state.Seats![0].PantheonCount);
+        Assert.Equal(MythicDecks.StarterSeat(hostGods).DeckGods.Count, state.Seats![0].PantheonCount);
         await host.CommandAsync(Msg.MatchConcede, new EmptyPayload());
     }
 

@@ -407,7 +407,7 @@ public sealed class MatchActor
                 autoPicked = s.AutoPicked,
                 deckId = s.DeckId,
                 deck = _setup.Seats[index].Deck,
-                // Null: Divine Favour draws from every other God of the faction. A replay needs this exact set.
+                // The only Gods Divine Favour can give this seat. A replay needs this exact set.
                 deckGods = _setup.Seats[index].DeckGods
             }),
             deckRules = DeckRulesAudit(_setup.DeckRules ?? MythicDeckRules.Default)

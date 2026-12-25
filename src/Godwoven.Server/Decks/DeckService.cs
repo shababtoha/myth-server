@@ -30,7 +30,7 @@ public static class DeckErr
 
 public sealed class DeckRulesView
 {
-    public int DeckSize { get; set; }
+    public int? DeckSize { get; set; }
     public int? MaxGods { get; set; }
     public int? MaxHeroes { get; set; }
     public int? MaxHumans { get; set; }
@@ -261,7 +261,8 @@ public sealed class DeckService
             picks = null;
         }
         if (picks == null) return Refuse(Err.Payload, "match.v3.patrons needs offense and defense God ids, a deck, or a deckId.");
-        if (picks.DeckGods != null) return Refuse(Err.Payload, "deckGods is not accepted. Send a deck or a deckId.");
+        if (payload is { ValueKind: JsonValueKind.Object } sent && sent.TryGetProperty("deckGods", out _))
+            return Refuse(Err.Payload, "deckGods is not accepted. Send a deck or a deckId.");
 
         if (!string.IsNullOrWhiteSpace(deckId))
         {

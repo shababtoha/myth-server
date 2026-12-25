@@ -272,7 +272,7 @@ Every match (queue, friend room, against the AI, and rematches) starts with a bl
    { "offense": "GR19", "defense": "GR18" }
    ```
 
-   `offense` goes in the Offense lane and `defense` in the Defense lane. Both must be different Gods of your faction. With only the two patrons you play your faction's starter deck. To bring a deck, send one of:
+   `offense` goes in the Offense lane and `defense` in the Defense lane. Both must be different Gods of your faction. With only the two patrons you play your faction's fixed starter deck (15 cards, its Gods are the Favour pantheon). To bring a deck, send one of:
 
    ```json
    { "deckId": "3f0c…" }
@@ -281,7 +281,7 @@ Every match (queue, friend room, against the AI, and rematches) starts with a bl
 
    `deckId` is a saved deck; its patrons and cards are used, so send it on its own. `deck` is a deck list checked like `deck.save`. Either way the deck must be of your faction for this match (the faction from `queue.join`, `room.create` or `room.join`), so queue with the deck's faction. The deck is checked again here, because the rules may have changed since it was saved. `deckGods` is refused: the server works out the Divine Favour Gods from the deck. The result is `{ "accepted": true }`. You can send it again to change your pick until both seats have picked. Errors: `PAYLOAD_INVALID` (missing ids, not a God, the same God twice, another faction's God, `deckGods`, or `deckId` together with other fields, with the reason as `message`), `DECK_INVALID`, `DECK_NOT_FOUND`, `CARD_NOT_OWNED`, and `WRONG_PHASE` when no pick is open. After a reconnect, `current` in `match.v3.pick` shows your patrons and `deckId` your saved deck, if you picked with one.
 
-   The opponent never sees your deck, its id or its cards. Like every seat's state, theirs shows your patrons once the match starts, and the counts the rules engine makes public: cards in hand and draw pile, and `pantheonCount`, how many Gods Divine Favour could still give you.
+   The opponent never sees your deck, its id or its cards. Their state shows your patrons once the match starts and how many cards you hold and have left to draw. Your `pantheonCount` and `favoursLeft` show as `-1` to them, so they can't count the Gods in your deck.
 
 3. After each accepted pick both seats receive `match.v3.picked` (no `seq`). It says who has picked, never what:
 
@@ -322,7 +322,7 @@ After `queue.matched` or `room.started`, each seat receives, in order and with `
 
 Nothing else is needed before the first input. Each player uses a starter deck (two of each Human, one of each Hero) and the patrons from the pick.
 
-Each seat in `V3StateView.seats` has `patrons` (same order), `pantheonCount` (the faction's other Gods, kept aside face down), `favoursReceived` and `favoursLeft`. There is no God reserve: a round loser gets a random God from its pantheon into hand (Divine Favour). The `DivineFavour` event goes to both seats, but only its owner sees which God: for the other seat `cardId` and `cardIds` are left out, `cardInstanceId` is `-1` and `text` is the public line. `PatronPassive` events mark a patron's passive firing.
+Each seat in `V3StateView.seats` has `patrons` (same order), `pantheonCount` (the Gods of that seat's deck not yet given, kept aside face down), `favoursReceived` and `favoursLeft`; the other seat sees `pantheonCount` and `favoursLeft` as `-1`. There is no God reserve: a round loser gets a random God from its pantheon into hand (Divine Favour), and a deck with no Gods gets none. The `DivineFavour` event goes to both seats, but only its owner sees which God: for the other seat `cardId` and `cardIds` are left out, `cardInstanceId` is `-1` and `text` is the public line. `PatronPassive` events mark a patron's passive firing.
 
 ### Inputs
 
