@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Godwoven.Server.Matches;
 using Godwoven.Server.Stores;
 using Microsoft.Extensions.Options;
 using Yggdrasil.Protocol;
@@ -59,7 +60,7 @@ public sealed class DeckView
     public string? Defense { get; set; }
     public string[]? Cards { get; set; }
     public DeckCounts? Counts { get; set; }
-    /// <summary>False when the deck no longer meets the current rules (limits can change after balance passes).</summary>
+    /// <summary>False while the deck is unfinished, or when it no longer meets the current rules (limits can change after balance passes). Only a valid deck can be brought to a match.</summary>
     public bool Valid { get; set; }
     /// <summary>Why it is not valid, ready to show. Null when valid.</summary>
     public string? Problem { get; set; }
@@ -83,11 +84,16 @@ public sealed class DeckDeletedResult
     public bool Deleted { get; set; }
 }
 
-/// <summary>deck.save: no id makes a new deck; an id replaces that deck (edit).</summary>
+/// <summary>
+/// deck.save: no id makes a new deck; an id replaces that deck (edit). An unfinished deck can be saved:
+/// patrons may be left out and the cards need not meet the rules yet. Faction is needed only when
+/// neither a patron nor a card says it.
+/// </summary>
 public sealed class DeckSaveCommand
 {
     public string? Id { get; set; }
     public string? Name { get; set; }
+    public string? Faction { get; set; }
     public string? Offense { get; set; }
     public string? Defense { get; set; }
     public string[]? Cards { get; set; }
@@ -126,6 +132,8 @@ public sealed record SeatChoice(MythicSeatSetup? Seat, string? DeckId, string? C
 public sealed class DeckService
 {
     public const int MaxNameLength = 32;
+    /// <summary>Card cap for an unfinished deck if the rules ever set no deck size.</summary>
+    const int MaxUnsizedDeck = 40;
 
     readonly IDeckRepository _decks;
     readonly ICardCollection _collection;
@@ -176,13 +184,29 @@ public sealed class DeckService
 
     async Task<Envelope> SaveAsync(string playerId, string id, DeckSaveCommand? command, CancellationToken ct)
     {
-        if (command == null) return Envelope.Error(id, Err.Payload, "deck.save needs name, offense, defense and cards.");
+        if (command == null) return Envelope.Error(id, Err.Payload, "deck.save needs a name, and offense, defense and cards so far.");
         if (!TryName(command.Name, out var name, out var nameError)) return Envelope.Error(id, Err.Payload, nameError!);
-        var patrons = new List<string> { command.Offense ?? "", command.Defense ?? "" };
+        var patrons = new List<string> { command.Offense?.Trim() ?? "", command.Defense?.Trim() ?? "" };
         var cards = (command.Cards ?? Array.Empty<string>()).ToList();
-        var invalid = MythicDecks.CheckDeck(cards, patrons, Rules);
-        if (invalid != null) return Envelope.Error(id, DeckErr.Invalid, invalid);
-        var missing = await _collection.FirstMissingAsync(playerId, patrons.Concat(cards), ct);
+        // An unfinished deck is saved with its problem listed; only what can never become a deck is refused.
+        var cap = Rules.DeckSize ?? MaxUnsizedDeck;
+        if (cards.Count > cap) return Envelope.Error(id, DeckErr.Invalid, "A deck has at most " + cap + " cards (this one has " + cards.Count + ").");
+        foreach (var cardId in cards)
+            if (!MythicCatalog.TryGet(cardId ?? "", out var card) || card.IsToken)
+                return Envelope.Error(id, DeckErr.Invalid, (cardId ?? "null") + " can't be in a deck.");
+        foreach (var patron in patrons)
+            if (patron.Length > 0 && (!MythicCatalog.TryGet(patron, out var god) || !god.IsGod))
+                return Envelope.Error(id, DeckErr.Invalid, patron + " is not a God, so it can't be a patron.");
+        string? faction;
+        if (!string.IsNullOrWhiteSpace(command.Faction))
+        {
+            faction = V3Wire.NormalizeFaction(command.Faction);
+            if (faction == null) return Envelope.Error(id, Err.Payload, "faction must be one of " + string.Join(", ", MythicDecks.Factions) + ".");
+        }
+        else
+            faction = patrons.Concat(cards).Where(c => c.Length > 0).Select(c => MythicCatalog.Get(c).Faction).FirstOrDefault();
+        if (faction == null) return Envelope.Error(id, Err.Payload, "An empty deck needs a faction.");
+        var missing = await _collection.FirstMissingAsync(playerId, patrons.Where(p => p.Length > 0).Concat(cards), ct);
         if (missing != null) return Envelope.Error(id, DeckErr.NotOwned, NotOwnedMessage(missing));
 
         var now = _clock.UtcNow;
@@ -196,7 +220,7 @@ public sealed class DeckService
                 Id = Guid.NewGuid().ToString("N"),
                 PlayerId = playerId,
                 Name = name!,
-                Faction = MythicCatalog.Get(patrons[0]).Faction,
+                Faction = faction,
                 Offense = patrons[0],
                 Defense = patrons[1],
                 Cards = cards,
@@ -210,7 +234,7 @@ public sealed class DeckService
             if (existing == null) return Envelope.Error(id, DeckErr.NotFound, "That deck was not found.");
             deck = existing;
             deck.Name = name!;
-            deck.Faction = MythicCatalog.Get(patrons[0]).Faction;
+            deck.Faction = faction;
             deck.Offense = patrons[0];
             deck.Defense = patrons[1];
             deck.Cards = cards;
@@ -335,15 +359,19 @@ public sealed class DeckService
 
     static DeckView View(DeckRecord deck)
     {
-        var problem = MythicDecks.CheckDeck(deck.Cards, new[] { deck.Offense, deck.Defense }, Rules);
+        var problem = deck.Offense.Length == 0 || deck.Defense.Length == 0
+            ? "Pick a patron God for each lane."
+            : MythicCatalog.Get(deck.Offense).Faction != deck.Faction
+                ? MythicCatalog.Get(deck.Offense).Name + " is " + MythicCatalog.Get(deck.Offense).Faction + "; this deck is " + deck.Faction + "."
+                : MythicDecks.CheckDeck(deck.Cards, new[] { deck.Offense, deck.Defense }, Rules);
         var (gods, heroes, humans) = MythicDecks.CountDeck(deck.Cards);
         return new DeckView
         {
             Id = deck.Id,
             Name = deck.Name,
             Faction = deck.Faction,
-            Offense = deck.Offense,
-            Defense = deck.Defense,
+            Offense = deck.Offense.Length == 0 ? null : deck.Offense,
+            Defense = deck.Defense.Length == 0 ? null : deck.Defense,
             Cards = deck.Cards.ToArray(),
             Counts = new DeckCounts { Gods = gods, Heroes = heroes, Humans = humans },
             Valid = problem == null,

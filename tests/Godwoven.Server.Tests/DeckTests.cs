@@ -124,26 +124,51 @@ public class DeckTests
     }
 
     [Fact]
-    public async Task Decks_that_break_the_rules_are_refused_with_the_rule()
+    public async Task Unfinished_decks_are_saved_with_their_problem_and_cannot_be_played()
     {
         await using var app = new DeckApp();
-        await using var player = await Player(app, "Dana");
+        var (host, guest) = await FriendRoom(app, MythicCatalog.Greek, MythicCatalog.Norse);
+        await using var _h = host;
+        await using var _g = guest;
         var (patrons, cards) = LegalDeck(MythicCatalog.Greek);
 
+        // Too many Gods: saved, flagged, and refused at the pick with the same rule.
         var otherGods = MythicCatalog.All.Where(c => c.Faction == MythicCatalog.Greek && c.IsGod && !patrons.Contains(c.Id)).Select(c => c.Id).Take(4).ToArray();
         var mortals = cards.Where(c => !MythicCatalog.Get(c).IsGod).Take(11);
-        var tooManyGods = await Send(player, DeckMsg.Save, SaveBody(null, "Gods", patrons, otherGods.Concat(mortals).ToArray()));
-        Assert.Equal(DeckErr.Invalid, Code(tooManyGods));
-        Assert.StartsWith("Too many Gods", tooManyGods.ReadPayload<ErrorPayload>()!.Message);
+        var gods = await Send(host, DeckMsg.Save, SaveBody(null, "Gods", patrons, otherGods.Concat(mortals).ToArray()));
+        Assert.Equal("result", gods.Kind);
+        var godsDeck = gods.Payload!.Value.GetProperty("deck");
+        Assert.False(godsDeck.GetProperty("valid").GetBoolean());
+        Assert.StartsWith("Too many Gods", godsDeck.GetProperty("problem").GetString());
 
-        Assert.Equal(DeckErr.Invalid, Code(await Send(player, DeckMsg.Save, SaveBody(null, "Short", patrons, cards.Take(14).ToArray()))));
-        var norse = MythicCatalog.All.First(c => c.Faction == MythicCatalog.Norse && c.Class == CardClass.Human && !c.IsToken).Id;
-        var mixed = cards.ToArray();
-        mixed[^1] = norse;
-        Assert.Equal(DeckErr.Invalid, Code(await Send(player, DeckMsg.Save, SaveBody(null, "Mixed", patrons, mixed))));
-        Assert.Equal(Err.Payload, Code(await Send(player, DeckMsg.Save, SaveBody(null, " ", patrons, cards))));
-        Assert.Equal(Err.Payload, Code(await Send(player, DeckMsg.Save, SaveBody(null, new string('x', 33), patrons, cards))));
-        Assert.Empty((await Send(player, DeckMsg.List, new { })).Payload!.Value.GetProperty("decks").EnumerateArray());
+        // A deck in progress: no patrons yet, a few cards.
+        var draft = await Send(host, DeckMsg.Save, new { name = "Draft", cards = cards.Take(3) });
+        var draftDeck = draft.Payload!.Value.GetProperty("deck");
+        Assert.Equal(MythicCatalog.Greek, draftDeck.GetProperty("faction").GetString());
+        Assert.False(draftDeck.GetProperty("valid").GetBoolean());
+        Assert.False(draftDeck.TryGetProperty("offense", out _));
+        var empty = await Send(guest, DeckMsg.Save, new { name = "Empty", faction = "norse", cards = Array.Empty<string>() });
+        Assert.Equal(MythicCatalog.Norse, empty.Payload!.Value.GetProperty("deck").GetProperty("faction").GetString());
+        Assert.Equal(Err.Payload, Code(await Send(guest, DeckMsg.Save, new { name = "Nothing", cards = Array.Empty<string>() })));
+
+        // Still refused: too many cards, unknown cards, a non-God patron and bad names. The host is at its 2 decks here,
+        // so these edit the draft, and a refusal leaves it as it was.
+        var draftId = draftDeck.GetProperty("id").GetString();
+        Assert.Equal(DeckErr.Limit, Code(await Send(host, DeckMsg.Save, SaveBody(null, "Over", patrons, cards))));
+        Assert.Equal(DeckErr.Invalid, Code(await Send(host, DeckMsg.Save, SaveBody(draftId, "Big", patrons, cards.Concat(cards.Take(1)).ToArray()))));
+        Assert.Equal(DeckErr.Invalid, Code(await Send(host, DeckMsg.Save, SaveBody(draftId, "Odd", patrons, cards.Take(14).Append("XX99").ToArray()))));
+        var mortal = cards.First(c => !MythicCatalog.Get(c).IsGod);
+        Assert.Equal(DeckErr.Invalid, Code(await Send(host, DeckMsg.Save, SaveBody(draftId, "Odd", new[] { mortal, patrons[1] }, cards))));
+        Assert.Equal(Err.Payload, Code(await Send(host, DeckMsg.Save, SaveBody(draftId, " ", patrons, cards))));
+        Assert.Equal(Err.Payload, Code(await Send(host, DeckMsg.Save, SaveBody(draftId, new string('x', 33), patrons, cards))));
+
+        await WaitFor(host, V3Msg.Pick);
+        var godsId = godsDeck.GetProperty("id").GetString();
+        var refused = await Send(host, Msg.V3Patrons, new { deckId = godsId });
+        Assert.Equal(DeckErr.Invalid, Code(refused));
+        Assert.StartsWith("Too many Gods", refused.ReadPayload<ErrorPayload>()!.Message);
+        Assert.Equal(DeckErr.Invalid, Code(await Send(host, Msg.V3Patrons, new { deckId = draftDeck.GetProperty("id").GetString() })));
+        Assert.DoesNotContain(guest.History, item => item.Type == V3Msg.Picked);
     }
 
     [Fact]

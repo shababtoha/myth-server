@@ -1,6 +1,6 @@
 # Godwoven protocol
 
-Version **2**. Transport is a WebSocket of UTF-8 JSON text frames. The server is authoritative: a client sends intents, and the server answers with results and a sequenced event log. A client never sends board state, and the server never applies a client's claim about power, energy, lanes, or glory.
+Version **3**. Transport is a WebSocket of UTF-8 JSON text frames. The server is authoritative: a client sends intents, and the server answers with results and a sequenced event log. A client never sends board state, and the server never applies a client's claim about power, energy, lanes, or glory.
 
 The shared C# shapes live in `Yggdrasil.Protocol` (`external/yggdrasil`). This document is the contract a Unity client can implement against. Read a payload with `Envelope.ReadPayload<T>()`.
 
@@ -10,7 +10,7 @@ Every frame is one JSON object:
 
 | Field | Type | When |
 | --- | --- | --- |
-| `v` | number | Always `2`. A command with any other value gets `UNSUPPORTED_VERSION` (its message asks the player to update the app), then `session.bye` with reason `unsupported-version`, and the socket closes. Version 2 added the [patron pick](#patron-pick); a version 1 app cannot answer it. Every server envelope carries `v: 2`. |
+| `v` | number | Always `3`. A command with any other value gets `UNSUPPORTED_VERSION` (its message asks the player to update the app), then `session.bye` with reason `unsupported-version`, and the socket closes. Version 2 added the [patron pick](#patron-pick) and version 3 [decks](#decks): the Divine Favour pantheon is the deck's Gods, and every match is played with a 15-card deck. Every server envelope carries `v: 3`. |
 | `kind` | string | `command` (client to server), `result`, `event`, or `error`. |
 | `type` | string | Message name, for example `match.play`. |
 | `id` | string | Required on commands. Results and errors copy it. Events omit it. |
@@ -19,19 +19,19 @@ Every frame is one JSON object:
 | `payload` | object | Type-specific body. Null fields are omitted. |
 
 ```json
-{ "v": 2, "kind": "command", "type": "match.play", "id": "8f1c", "payload": { "cardId": "RM01", "lane": "offense", "index": 0 } }
+{ "v": 3, "kind": "command", "type": "match.play", "id": "8f1c", "payload": { "cardId": "RM01", "lane": "offense", "index": 0 } }
 ```
 
 ```json
-{ "v": 2, "kind": "result", "type": "match.play", "id": "8f1c", "matchId": "ab12", "payload": { "accepted": true } }
+{ "v": 3, "kind": "result", "type": "match.play", "id": "8f1c", "matchId": "ab12", "payload": { "accepted": true } }
 ```
 
 ```json
-{ "v": 2, "kind": "event", "type": "match.card_played", "seq": 11, "matchId": "ab12", "payload": { "seat": "a", "cardId": "RM01" } }
+{ "v": 3, "kind": "event", "type": "match.card_played", "seq": 11, "matchId": "ab12", "payload": { "seat": "a", "cardId": "RM01" } }
 ```
 
 ```json
-{ "v": 2, "kind": "error", "type": "error", "id": "8f1c", "payload": { "code": "NOT_YOUR_TURN", "message": "It is not your turn." } }
+{ "v": 3, "kind": "error", "type": "error", "id": "8f1c", "payload": { "code": "NOT_YOUR_TURN", "message": "It is not your turn." } }
 ```
 
 Rules:
@@ -47,7 +47,7 @@ Rules:
 | Code | Meaning |
 | --- | --- |
 | `BAD_MESSAGE` | The frame is not an envelope, is not text, is too large, or a command has no id. |
-| `UNSUPPORTED_VERSION` | `v` is not 2. |
+| `UNSUPPORTED_VERSION` | `v` is not 3. |
 | `UNAUTHORIZED` | Missing or invalid token, or a command arrived before hello. |
 | `RATE_LIMITED` | The connection exceeded its token bucket. |
 | `PAYLOAD_INVALID` | A field is the wrong shape. `lane` must be `offense` or `defense`. `match.lane` `engineLane` must be `0` or `1`. |
@@ -225,14 +225,14 @@ All four are commands with a result, sent at any time, also during a match.
   "rules": {
     "deckSize": 15, "maxGods": 3, "maxHeroes": 5, "maxHumans": 10, "minMortals": 5,
     "humanCopies": 2, "heroCopies": 1, "godCopies": 1, "openingHand": 5,
-    "maxDecks": 20, "maxNameLength": 32
+    "maxDecks": 12, "maxNameLength": 32
   }
 }
 ```
 
-Decks are oldest first. `maxGods`, `maxHeroes` and `maxHumans` are absent when that limit is off; `maxGods` counts Gods besides the two patrons. `minMortals` is the fewest Humans and Heroes together. `valid` is false, with the reason in `problem`, when a saved deck no longer meets the current rules; such a deck can't be brought to a match until it is edited.
+Decks are oldest first. `maxGods`, `maxHeroes` and `maxHumans` are absent when that limit is off; `maxGods` counts Gods besides the two patrons. `minMortals` is the fewest Humans and Heroes together. `valid` is false, with the reason in `problem`, while a deck is unfinished or when it no longer meets the current rules. Only a valid deck can be brought to a match; picking any other gets `DECK_INVALID` with the same reason.
 
-`deck.save` `{ "id"?, "name", "offense", "defense", "cards" }` → `{ "deck": { … } }`. Without `id` it makes a new deck; with one it replaces that deck (edit). The deck is checked in full: `DECK_INVALID` with the rule broken, `DECK_LIMIT`, `DECK_NOT_FOUND` for an id you don't have, and `PAYLOAD_INVALID` for an empty name, a name over `maxNameLength` characters, or a name with control characters. Names are trimmed.
+`deck.save` `{ "id"?, "name", "faction"?, "offense"?, "defense"?, "cards" }` → `{ "deck": { … } }`. Without `id` it makes a new deck; with one it replaces that deck (edit). An unfinished deck can be saved: patrons may be left out, and the cards need not meet the rules yet; the result shows `valid: false` and the `problem`. `faction` is needed only when no patron or card says it (an empty deck). Refused: `DECK_INVALID` for more than `deckSize` cards, an unknown card or token, or a patron that is not a God; `DECK_LIMIT`; `DECK_NOT_FOUND` for an id you don't have; `PAYLOAD_INVALID` for an empty name, a name over `maxNameLength` characters, a name with control characters, an unknown `faction`, or an empty deck with no `faction`. Names are trimmed.
 
 `deck.rename` `{ "id", "name" }` → `{ "deck": { … } }`.
 
@@ -432,7 +432,7 @@ Leaving the queue is immediate. Friend rooms that have not started are left imme
   "state": { },
   "clock": { "seatToAct": 1, "seconds": 25, "deadline": "…", "actionIndex": 17 },
   "events": [
-    { "v": 2, "kind": "event", "type": "match.v3.resolved", "seq": 13, "matchId": "…", "payload": { } }
+    { "v": 3, "kind": "event", "type": "match.v3.resolved", "seq": 13, "matchId": "…", "payload": { } }
   ]
 }
 ```
