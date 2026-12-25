@@ -1,0 +1,222 @@
+using System.Text.Json;
+using Godwoven.Client;
+using Godwoven.Persistence;
+using Godwoven.Server.Decks;
+using Godwoven.Server.Matches;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Yggdrasil.Protocol;
+using Yggdrasil.Rules.Mythic;
+using static Godwoven.Server.Tests.PatronPickTests;
+
+namespace Godwoven.Server.Tests;
+
+/// <summary>Saved decks and bringing one to a match.</summary>
+public class DeckTests
+{
+    sealed class RecordingJournal : IMatchJournal
+    {
+        public readonly List<StoredEvent> Events = new();
+        public void Begin(StoredMatch match) { }
+        public void Append(StoredEvent evt) { lock (Events) Events.Add(evt); }
+        public void Complete(StoredResult result) { }
+        public Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<IReadOnlyList<StoredEvent>> ReadAsync(string matchId, long afterSeq, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<StoredEvent>>(Array.Empty<StoredEvent>());
+        public Task<ArchivedMatch?> FindAsync(string matchId, CancellationToken cancellationToken) => Task.FromResult<ArchivedMatch?>(null);
+    }
+
+    sealed class DeckApp : GodwovenApp
+    {
+        public readonly RecordingJournal Journal = new();
+
+        protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            builder.UseSetting("Server:MaxDecksPerPlayer", "2");
+            builder.ConfigureTestServices(services =>
+            {
+                services.RemoveAll<IMatchJournal>();
+                services.AddSingleton<IMatchJournal>(Journal);
+            });
+        }
+    }
+
+    /// <summary>A legal deck: the starter patrons, 2 other Gods, 4 Heroes and 9 Humans of the faction.</summary>
+    internal static (string[] Patrons, string[] Cards) LegalDeck(string faction)
+    {
+        var patrons = MythicDecks.StarterPatrons(faction).ToArray();
+        var cards = MythicCatalog.All.Where(c => c.Faction == faction && !c.IsToken).ToList();
+        var gods = cards.Where(c => c.IsGod && !patrons.Contains(c.Id)).Take(2).Select(c => c.Id);
+        var heroes = cards.Where(c => !c.IsGod && c.Class == CardClass.Hero).Take(4).Select(c => c.Id);
+        var humans = cards.Where(c => !c.IsGod && c.Class == CardClass.Human).SelectMany(c => new[] { c.Id, c.Id }).Take(9);
+        var deck = gods.Concat(heroes).Concat(humans).ToArray();
+        Assert.Null(MythicDecks.CheckDeck(deck, patrons));
+        return (patrons, deck);
+    }
+
+    static object SaveBody(string? id, string name, string[] patrons, string[] cards) =>
+        new { id, name, offense = patrons[0], defense = patrons[1], cards };
+
+    static async Task<Envelope> Send(GodwovenClient client, string type, object body) =>
+        await client.SendCommandAsync(Command(type, JsonSerializer.Serialize(body)));
+
+    static string Code(Envelope error) => error.ReadPayload<ErrorPayload>()!.Code!;
+
+    static async Task<GodwovenClient> Player(GodwovenApp app, string name) =>
+        await Connect(app, app.CreateClient(), name, autoPick: false);
+
+    [Fact]
+    public async Task Decks_are_saved_listed_renamed_edited_and_deleted()
+    {
+        await using var app = new DeckApp();
+        await using var player = await Player(app, "Dana");
+        await using var other = await Player(app, "Omar");
+        var (patrons, cards) = LegalDeck(MythicCatalog.Greek);
+
+        var empty = await Send(player, DeckMsg.List, new { });
+        Assert.Equal("result", empty.Kind);
+        Assert.Empty(empty.Payload!.Value.GetProperty("decks").EnumerateArray());
+        var rules = empty.Payload!.Value.GetProperty("rules");
+        Assert.Equal(MythicDeckRules.Default.DeckSize, rules.GetProperty("deckSize").GetInt32());
+        Assert.Equal(MythicDeckRules.Default.MaxGods, rules.GetProperty("maxGods").GetInt32());
+        Assert.Equal(MythicDeckRules.Default.MaxHeroes, rules.GetProperty("maxHeroes").GetInt32());
+        Assert.Equal(MythicDeckRules.Default.MaxHumans, rules.GetProperty("maxHumans").GetInt32());
+        Assert.Equal(2, rules.GetProperty("maxDecks").GetInt32());
+
+        var saved = await Send(player, DeckMsg.Save, SaveBody(null, "  Storm  ", patrons, cards));
+        Assert.Equal("result", saved.Kind);
+        var deck = saved.Payload!.Value.GetProperty("deck");
+        var id = deck.GetProperty("id").GetString()!;
+        Assert.Equal("Storm", deck.GetProperty("name").GetString());
+        Assert.Equal(MythicCatalog.Greek, deck.GetProperty("faction").GetString());
+        Assert.True(deck.GetProperty("valid").GetBoolean());
+        Assert.Equal(2, deck.GetProperty("counts").GetProperty("gods").GetInt32());
+        Assert.Equal(4, deck.GetProperty("counts").GetProperty("heroes").GetInt32());
+        Assert.Equal(9, deck.GetProperty("counts").GetProperty("humans").GetInt32());
+
+        Assert.Equal("result", (await Send(player, DeckMsg.Rename, new { id, name = "Thunder" })).Kind);
+        var edited = cards.ToArray();
+        edited[0] = MythicCatalog.All.First(c => c.Faction == MythicCatalog.Greek && c.IsGod && !patrons.Contains(c.Id) && !cards.Contains(c.Id)).Id;
+        var edit = await Send(player, DeckMsg.Save, SaveBody(id, "Thunder", patrons, edited));
+        Assert.Equal(id, edit.Payload!.Value.GetProperty("deck").GetProperty("id").GetString());
+
+        var list = (await Send(player, DeckMsg.List, new { })).Payload!.Value.GetProperty("decks").EnumerateArray().ToList();
+        Assert.Single(list);
+        Assert.Equal("Thunder", list[0].GetProperty("name").GetString());
+        Assert.Equal(edited, Strings(list[0], "cards"));
+
+        // Another player can't see, rename or delete it.
+        Assert.Empty((await Send(other, DeckMsg.List, new { })).Payload!.Value.GetProperty("decks").EnumerateArray());
+        Assert.Equal(DeckErr.NotFound, Code(await Send(other, DeckMsg.Rename, new { id, name = "Mine" })));
+        Assert.Equal(DeckErr.NotFound, Code(await Send(other, DeckMsg.Delete, new { id })));
+        Assert.Equal(DeckErr.NotFound, Code(await Send(other, DeckMsg.Save, SaveBody(id, "Mine", patrons, cards))));
+
+        // Two decks at most here.
+        Assert.Equal("result", (await Send(player, DeckMsg.Save, SaveBody(null, "Second", patrons, cards))).Kind);
+        Assert.Equal(DeckErr.Limit, Code(await Send(player, DeckMsg.Save, SaveBody(null, "Third", patrons, cards))));
+
+        var deleted = await Send(player, DeckMsg.Delete, new { id });
+        Assert.True(deleted.Payload!.Value.GetProperty("deleted").GetBoolean());
+        Assert.Equal(DeckErr.NotFound, Code(await Send(player, DeckMsg.Delete, new { id })));
+        Assert.Single((await Send(player, DeckMsg.List, new { })).Payload!.Value.GetProperty("decks").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task Decks_that_break_the_rules_are_refused_with_the_rule()
+    {
+        await using var app = new DeckApp();
+        await using var player = await Player(app, "Dana");
+        var (patrons, cards) = LegalDeck(MythicCatalog.Greek);
+
+        var otherGods = MythicCatalog.All.Where(c => c.Faction == MythicCatalog.Greek && c.IsGod && !patrons.Contains(c.Id)).Select(c => c.Id).Take(4).ToArray();
+        var mortals = cards.Where(c => !MythicCatalog.Get(c).IsGod).Take(11);
+        var tooManyGods = await Send(player, DeckMsg.Save, SaveBody(null, "Gods", patrons, otherGods.Concat(mortals).ToArray()));
+        Assert.Equal(DeckErr.Invalid, Code(tooManyGods));
+        Assert.StartsWith("Too many Gods", tooManyGods.ReadPayload<ErrorPayload>()!.Message);
+
+        Assert.Equal(DeckErr.Invalid, Code(await Send(player, DeckMsg.Save, SaveBody(null, "Short", patrons, cards.Take(14).ToArray()))));
+        var norse = MythicCatalog.All.First(c => c.Faction == MythicCatalog.Norse && c.Class == CardClass.Human && !c.IsToken).Id;
+        var mixed = cards.ToArray();
+        mixed[^1] = norse;
+        Assert.Equal(DeckErr.Invalid, Code(await Send(player, DeckMsg.Save, SaveBody(null, "Mixed", patrons, mixed))));
+        Assert.Equal(Err.Payload, Code(await Send(player, DeckMsg.Save, SaveBody(null, " ", patrons, cards))));
+        Assert.Equal(Err.Payload, Code(await Send(player, DeckMsg.Save, SaveBody(null, new string('x', 33), patrons, cards))));
+        Assert.Empty((await Send(player, DeckMsg.List, new { })).Payload!.Value.GetProperty("decks").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task A_saved_deck_is_brought_to_a_match_and_the_opponent_never_sees_it()
+    {
+        await using var app = new DeckApp();
+        var (host, guest) = await FriendRoom(app, MythicCatalog.Greek, MythicCatalog.Norse);
+        await using var _h = host;
+        await using var _g = guest;
+        var (patrons, cards) = LegalDeck(MythicCatalog.Greek);
+        var saved = await Send(host, DeckMsg.Save, SaveBody(null, "Storm", patrons, cards));
+        var deckId = saved.Payload!.Value.GetProperty("deck").GetProperty("id").GetString()!;
+        await WaitFor(host, V3Msg.Pick);
+
+        Assert.Equal("result", (await Send(host, Msg.V3Patrons, new { deckId })).Kind);
+        Assert.Equal("result", (await guest.CommandAsync(Msg.V3Patrons, MythicProtocol.StarterPatrons(MythicCatalog.Norse))).Kind);
+
+        var state = (await WaitFor(host, Msg.V3State)).ReadPayload<V3StateView>()!;
+        var mine = state.Seats![0];
+        Assert.Equal(patrons, mine.Patrons);
+        var deckGods = cards.Where(c => MythicCatalog.Get(c).IsGod).ToArray();
+        Assert.Equal(deckGods.Length, mine.PantheonCount);
+        Assert.All(mine.Hand!, card => Assert.Contains(card.CardId, cards));
+        Assert.All(mine.Hand!, card => Assert.False(MythicCatalog.Get(card.CardId!).IsGod));
+        Assert.Equal(MythicDeckRules.Default.OpeningHand, mine.HandCount);
+        Assert.Equal(cards.Length - deckGods.Length - mine.HandCount, mine.DeckCount);
+
+        // The guest learns the host's patrons at the start, and nothing of the deck.
+        await WaitFor(guest, Msg.V3State);
+        foreach (var item in guest.History)
+        {
+            var raw = item.Payload?.GetRawText() ?? "";
+            Assert.DoesNotContain(deckId, raw);
+            foreach (var god in deckGods) Assert.DoesNotContain(god, raw);
+        }
+        var guestView = (await WaitFor(guest, Msg.V3State)).ReadPayload<V3StateView>()!.Seats![0];
+        Assert.True(guestView.Hand == null || guestView.Hand.Length == 0, "the guest must not see the host's hand");
+
+        // The private audit keeps what a replay needs: the deck, its Gods and the deck rules.
+        var opening = app.Journal.Events.First(e => e.Type == V3Msg.Started);
+        using var audit = JsonDocument.Parse(opening.PayloadJson);
+        var seat = audit.RootElement.GetProperty("seats")[0];
+        Assert.Equal(deckId, seat.GetProperty("deckId").GetString());
+        Assert.Equal(deckGods, seat.GetProperty("deckGods").EnumerateArray().Select(x => x.GetString()));
+        Assert.Equal(JsonValueKind.Null, audit.RootElement.GetProperty("seats")[1].GetProperty("deckGods").ValueKind);
+        Assert.Equal(MythicDeckRules.Default.MaxGods, audit.RootElement.GetProperty("deckRules").GetProperty("maxGods").GetInt32());
+        await host.CommandAsync(Msg.MatchConcede, new EmptyPayload());
+    }
+
+    [Fact]
+    public async Task Picks_never_take_an_unchecked_deck_or_a_god_list()
+    {
+        await using var app = new DeckApp();
+        var (host, guest) = await FriendRoom(app, MythicCatalog.Greek, MythicCatalog.Norse);
+        await using var _h = host;
+        await using var _g = guest;
+        await WaitFor(host, V3Msg.Pick);
+        var (patrons, cards) = LegalDeck(MythicCatalog.Greek);
+        var gods = cards.Where(c => MythicCatalog.Get(c).IsGod).ToArray();
+
+        Assert.Equal(Err.Payload, Code(await Send(host, Msg.V3Patrons, new { offense = patrons[0], defense = patrons[1], deckGods = gods })));
+        Assert.Equal(DeckErr.Invalid, Code(await Send(host, Msg.V3Patrons, new { offense = patrons[0], defense = patrons[1], deck = cards.Take(14) })));
+        Assert.Equal(DeckErr.NotFound, Code(await Send(host, Msg.V3Patrons, new { deckId = "nope" })));
+        Assert.Equal(Err.Payload, Code(await Send(host, Msg.V3Patrons, new { deckId = "x", offense = patrons[0], defense = patrons[1] })));
+        var (norsePatrons, norseCards) = LegalDeck(MythicCatalog.Norse);
+        Assert.Equal(Err.Payload, Code(await Send(host, Msg.V3Patrons, new { offense = norsePatrons[0], defense = norsePatrons[1], deck = norseCards })));
+        Assert.DoesNotContain(guest.History, item => item.Type == V3Msg.Picked);
+
+        // An inline deck list is checked and used.
+        Assert.Equal("result", (await Send(host, Msg.V3Patrons, new { offense = patrons[0], defense = patrons[1], deck = cards })).Kind);
+        Assert.Equal("result", (await guest.CommandAsync(Msg.V3Patrons, MythicProtocol.StarterPatrons(MythicCatalog.Norse))).Kind);
+        var state = (await WaitFor(host, Msg.V3State)).ReadPayload<V3StateView>()!;
+        Assert.Equal(gods.Length, state.Seats![0].PantheonCount);
+        await host.CommandAsync(Msg.MatchConcede, new EmptyPayload());
+    }
+}

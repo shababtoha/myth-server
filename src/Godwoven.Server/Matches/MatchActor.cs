@@ -24,8 +24,15 @@ public sealed record MatchReply(bool Ok, string Code = "", string Message = "")
     public static MatchReply Fail(string code, string message) => new(false, code, message);
 }
 
-/// <summary>One side of a match: a person, or the random AI, with its two patron Gods (Offense lane first).</summary>
-public sealed record MatchSeat(string PlayerId, string Name, string Faction, bool IsAi, IReadOnlyList<string> Patrons, bool AutoPicked = false);
+/// <summary>
+/// One side of a match: a person, or the random AI. Setup is the checked engine seat (patrons, deck and
+/// Divine Favour Gods), always built by DeckService.TrySeat, never taken from a client as it is.
+/// DeckId names the saved deck it came from, if any.
+/// </summary>
+public sealed record MatchSeat(string PlayerId, string Name, string Faction, bool IsAi, MythicSeatSetup Setup, bool AutoPicked = false, string? DeckId = null)
+{
+    public IReadOnlyList<string> Patrons => Setup.Gods;
+}
 
 /// <summary>
 /// One v0.3 match (<see cref="MythicMatch"/>), one loop. Sockets and timers only enqueue work, so the
@@ -104,12 +111,13 @@ public sealed class MatchActor
         if (seatA.IsAi || seatB.IsAi) _ai = new MythicRandomAI(unchecked(seed * 31 + 7));
     }
 
-    static MythicSeatSetup SeatSetup(MatchSeat seat)
+    static MythicSeatSetup SeatSetup(MatchSeat seat) => new()
     {
-        var setup = MythicDecks.Starter(seat.Faction, seat.Name);
-        setup.Gods = seat.Patrons.ToList();
-        return setup;
-    }
+        Name = seat.Name,
+        Deck = seat.Setup.Deck.ToList(),
+        Gods = seat.Setup.Gods.ToList(),
+        DeckGods = seat.Setup.DeckGods?.ToList()
+    };
 
     public string Id { get; }
     public string Mode { get; }
@@ -397,9 +405,28 @@ public sealed class MatchActor
                 isAi = s.IsAi,
                 patrons = _setup.Seats[index].Gods,
                 autoPicked = s.AutoPicked,
-                deck = _setup.Seats[index].Deck
-            })
+                deckId = s.DeckId,
+                deck = _setup.Seats[index].Deck,
+                // Null: Divine Favour draws from every other God of the faction. A replay needs this exact set.
+                deckGods = _setup.Seats[index].DeckGods
+            }),
+            deckRules = DeckRulesAudit(_setup.DeckRules ?? MythicDeckRules.Default)
         });
+
+    static object DeckRulesAudit(MythicDeckRules rules) => new
+    {
+        deckSize = rules.DeckSize,
+        humanCopies = rules.HumanCopies,
+        heroCopies = rules.HeroCopies,
+        godCopies = rules.GodCopies,
+        maxGods = rules.MaxGods,
+        maxHeroes = rules.MaxHeroes,
+        maxHumans = rules.MaxHumans,
+        minMortals = rules.MinMortals,
+        openingHand = rules.OpeningHand,
+        cheapCardsInOpening = rules.CheapCardsInOpening,
+        cheapCardCost = rules.CheapCardCost
+    };
 
     /// <summary>
     /// The input and its public events, unfiltered: a Divine Favour shows the God drawn, which the other

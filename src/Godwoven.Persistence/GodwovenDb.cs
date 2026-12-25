@@ -10,6 +10,7 @@ public sealed class GodwovenDb : DbContext
     public DbSet<PlayerRow> Players => Set<PlayerRow>();
     public DbSet<MatchRow> Matches => Set<MatchRow>();
     public DbSet<MatchEventRow> MatchEvents => Set<MatchEventRow>();
+    public DbSet<DeckRow> Decks => Set<DeckRow>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -58,6 +59,23 @@ public sealed class GodwovenDb : DbContext
             entity.Property(row => row.PayloadJson).HasColumnType("jsonb").IsRequired();
             entity.HasIndex(row => new { row.MatchId, row.Seq }).IsUnique();
             entity.HasOne<MatchRow>().WithMany().HasForeignKey(row => row.MatchId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<DeckRow>(entity =>
+        {
+            entity.ToTable("decks");
+            entity.HasKey(row => row.Id);
+            entity.Property(row => row.Id).HasMaxLength(32);
+            entity.Property(row => row.PlayerId).HasMaxLength(64).IsRequired();
+            entity.Property(row => row.Name).HasMaxLength(64).IsRequired();
+            entity.Property(row => row.Faction).HasMaxLength(32).IsRequired();
+            entity.Property(row => row.Offense).HasMaxLength(32).IsRequired();
+            entity.Property(row => row.Defense).HasMaxLength(32).IsRequired();
+            entity.Property(row => row.Cards).IsRequired();
+            entity.Property(row => row.CreatedAt).IsRequired();
+            entity.Property(row => row.UpdatedAt).IsRequired();
+            entity.HasIndex(row => new { row.PlayerId, row.CreatedAt });
+            entity.HasOne<PlayerRow>().WithMany().HasForeignKey(row => row.PlayerId).OnDelete(DeleteBehavior.Cascade);
         });
     }
 }

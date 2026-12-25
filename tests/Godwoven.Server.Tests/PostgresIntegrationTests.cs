@@ -70,6 +70,42 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
     }
 
     [Fact]
+    public async Task Saved_decks_survive_a_restart()
+    {
+        var (patrons, cards) = DeckTests.LegalDeck(Yggdrasil.Rules.Mythic.MythicCatalog.Roman);
+        GuestLogin login;
+        string deckId;
+        await using (var first = PlayHost())
+        {
+            login = await GodwovenClient.GuestAsync(first.CreateClient(), "Deck Keeper");
+            var seat = await Connect(first, login);
+            await using var _ = seat.Client;
+            var saved = await seat.Client.SendCommandAsync(PatronPickTests.Command(Godwoven.Server.Decks.DeckMsg.Save,
+                JsonSerializer.Serialize(new { name = "Legion", offense = patrons[0], defense = patrons[1], cards })));
+            Assert.Equal("result", saved.Kind);
+            deckId = saved.Payload!.Value.GetProperty("deck").GetProperty("id").GetString()!;
+        }
+        await using (var second = PlayHost())
+        {
+            var seat = await Connect(second, login);
+            await using var _ = seat.Client;
+            var list = await seat.Client.SendCommandAsync(PatronPickTests.Command(Godwoven.Server.Decks.DeckMsg.List, "{}"));
+            var deck = Assert.Single(list.Payload!.Value.GetProperty("decks").EnumerateArray());
+            Assert.Equal(deckId, deck.GetProperty("id").GetString());
+            Assert.Equal("Legion", deck.GetProperty("name").GetString());
+            Assert.Equal(cards, deck.GetProperty("cards").EnumerateArray().Select(x => x.GetString()));
+            Assert.True(deck.GetProperty("valid").GetBoolean());
+            var renamed = await seat.Client.SendCommandAsync(PatronPickTests.Command(Godwoven.Server.Decks.DeckMsg.Rename,
+                JsonSerializer.Serialize(new { id = deckId, name = "Legio X" })));
+            Assert.Equal("result", renamed.Kind);
+            var deleted = await seat.Client.SendCommandAsync(PatronPickTests.Command(Godwoven.Server.Decks.DeckMsg.Delete,
+                JsonSerializer.Serialize(new { id = deckId })));
+            Assert.Equal("result", deleted.Kind);
+            Assert.Empty(await second.Services.GetRequiredService<IDeckRepository>().ListAsync(login.PlayerId));
+        }
+    }
+
+    [Fact]
     public async Task Guest_token_is_persisted_and_a_bad_token_is_rejected()
     {
         await using var host = PlayHost();

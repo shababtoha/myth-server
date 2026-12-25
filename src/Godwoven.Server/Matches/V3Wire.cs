@@ -87,6 +87,8 @@ public sealed class V3PickPayload
     public string? Deadline { get; set; }
     /// <summary>Your current pick, if you have sent one. You can change it until both seats have picked.</summary>
     public V3PatronPicksPayload? Current { get; set; }
+    /// <summary>The saved deck of your current pick, if you picked with a deckId.</summary>
+    public string? DeckId { get; set; }
     public PlayerRef? Opponent { get; set; }
     public bool Rematch { get; set; }
     public string? PreviousMatchId { get; set; }

@@ -12,7 +12,7 @@ The rules come from a submodule, so a fresh clone does not build until it is fet
 git submodule update --init --recursive
 ```
 
-Requires the .NET 8 SDK and Docker Desktop. Postgres stores guest accounts, ratings, and finished-match history. Live boards stay in the match process.
+Requires the .NET 8 SDK and Docker Desktop. Postgres stores guest accounts, ratings, saved decks, and finished-match history. Live boards stay in the match process.
 
 Windows, from `E:\Godwoven - Server`:
 
@@ -116,6 +116,7 @@ GitHub Actions runs the test suite, the image build, and the compose end-to-end 
 | `Server:TurnTimeoutSeconds` | 25 | Seconds per input before the server times the seat out. `0` disables the clock. |
 | `Server:FriendTurnGraceMilliseconds` | 2000 | Silent extra time after each turn's deadline in friend matches. The clock shown to clients does not include it. |
 | `Server:PatronPickSeconds` | 30 | Time to pick two patron Gods before each match. A seat that doesn't pick gets its faction's starter pair. `0` skips the pick and uses the starter pairs. |
+| `Server:MaxDecksPerPlayer` | 20 | Saved decks each player may keep. |
 | `Server:AiThinkMilliseconds` | 900 | The random AI's pause before each input. |
 | `Server:MatchRetentionSeconds` | 600 | How long a finished match can still be resumed. |
 | `Server:ShutdownDrainSeconds` | 8 | How long `/ready` stays failing while sockets close. |

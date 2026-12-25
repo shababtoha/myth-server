@@ -24,16 +24,21 @@ if (string.IsNullOrWhiteSpace(connectionString)) connectionString = null;
 if (connectionString == null)
 {
     builder.Services.AddSingleton<IPlayerRepository, InMemoryPlayerRepository>();
+    builder.Services.AddSingleton<IDeckRepository, InMemoryDeckRepository>();
     builder.Services.AddSingleton<IMatchJournal, DiscardingMatchJournal>();
 }
 else
 {
     builder.Services.AddDbContextFactory<GodwovenDb>(options => options.UseNpgsql(connectionString));
     builder.Services.AddSingleton<IPlayerRepository, PostgresPlayerRepository>();
+    builder.Services.AddSingleton<IDeckRepository, PostgresDeckRepository>();
     builder.Services.AddSingleton<PostgresMatchJournal>();
     builder.Services.AddSingleton<IMatchJournal>(services => services.GetRequiredService<PostgresMatchJournal>());
     builder.Services.AddHostedService<MatchJournalHost>();
 }
+// No card collection yet: every card is owned. Swap this for the real collection when there is one.
+builder.Services.AddSingleton<ICardCollection, EveryCardOwned>();
+builder.Services.AddSingleton<Godwoven.Server.Decks.DeckService>();
 builder.Services.AddSingleton<IMatchmaker, Matchmaker>();
 builder.Services.AddSingleton<IRoomBook, RoomBook>();
 builder.Services.AddSingleton<ServerMetrics>();
@@ -81,10 +86,10 @@ if (connectionString != null)
         app.Services.GetRequiredService<IDbContextFactory<GodwovenDb>>(),
         app.Logger,
         CancellationToken.None);
-    app.Logger.LogInformation("PostgreSQL is the store for players, ratings, and match history.");
+    app.Logger.LogInformation("PostgreSQL is the store for players, ratings, saved decks, and match history.");
 }
 else
-    app.Logger.LogWarning("ConnectionStrings:Godwoven is empty. Players, ratings, and match history stay in memory and reset when this process stops.");
+    app.Logger.LogWarning("ConnectionStrings:Godwoven is empty. Players, ratings, saved decks, and match history stay in memory and reset when this process stops.");
 if (args.Contains("--migrate"))
 {
     if (connectionString == null)

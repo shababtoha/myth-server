@@ -278,7 +278,7 @@ public class PatronPickTests
         Assert.All(old.History, item => Assert.Equal(GodwovenClient.ProtocolVersion, item.V));
     }
 
-    static async Task<(GodwovenClient Host, GodwovenClient Guest)> FriendRoom(GodwovenApp app, string? hostFaction, string? guestFaction)
+    internal static async Task<(GodwovenClient Host, GodwovenClient Guest)> FriendRoom(GodwovenApp app, string? hostFaction, string? guestFaction)
     {
         var http = app.CreateClient();
         var host = await Connect(app, http, "Host", autoPick: false);
@@ -290,7 +290,7 @@ public class PatronPickTests
         return (host, guest);
     }
 
-    static Envelope Command(string type, string json) => new()
+    internal static Envelope Command(string type, string json) => new()
     {
         V = GodwovenClient.ProtocolVersion,
         Kind = Kind.Command,
@@ -299,7 +299,7 @@ public class PatronPickTests
         Payload = JsonDocument.Parse(json).RootElement.Clone()
     };
 
-    static async Task<GodwovenClient> Connect(GodwovenApp app, HttpClient http, string name, bool autoPick)
+    internal static async Task<GodwovenClient> Connect(GodwovenApp app, HttpClient http, string name, bool autoPick)
     {
         var login = await GodwovenClient.GuestAsync(http, name);
         var socket = await app.Server.CreateWebSocketClient().ConnectAsync(
@@ -310,10 +310,10 @@ public class PatronPickTests
         return client;
     }
 
-    static string[] Strings(JsonElement? node, string name) =>
+    internal static string[] Strings(JsonElement? node, string name) =>
         node!.Value.GetProperty(name).EnumerateArray().Select(x => x.GetString()!).ToArray();
 
-    static async Task<Envelope> WaitFor(GodwovenClient client, string type, TimeSpan? limit = null, string? matchId = null)
+    internal static async Task<Envelope> WaitFor(GodwovenClient client, string type, TimeSpan? limit = null, string? matchId = null)
     {
         var until = DateTime.UtcNow + (limit ?? TimeSpan.FromSeconds(10));
         while (DateTime.UtcNow < until)

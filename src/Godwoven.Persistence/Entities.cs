@@ -46,3 +46,17 @@ public sealed class MatchEventRow
     public string PayloadJson { get; set; } = "{}";
     public DateTimeOffset RecordedAt { get; set; }
 }
+
+/// <summary>A player-built deck: a name, the two patron Gods and the card ids. Checked by the server, not here.</summary>
+public sealed class DeckRow
+{
+    public string Id { get; set; } = "";
+    public string PlayerId { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Faction { get; set; } = "";
+    public string Offense { get; set; } = "";
+    public string Defense { get; set; } = "";
+    public List<string> Cards { get; set; } = new();
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+}

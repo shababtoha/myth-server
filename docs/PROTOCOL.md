@@ -63,6 +63,10 @@ Rules:
 | `NOT_HOST` | Only the host can start the room. |
 | `UNKNOWN_TYPE` | The server does not understand `type`. |
 | `DRAINING` | The process is shutting down and is not accepting new play. |
+| `DECK_INVALID` | The deck breaks a deck rule. `message` is the rule, ready to show, such as "Too many Gods: at most 3 besides the patrons (this deck has 4).". |
+| `DECK_NOT_FOUND` | You have no saved deck with that id. |
+| `DECK_LIMIT` | You already keep the most decks allowed (`rules.maxDecks`). |
+| `CARD_NOT_OWNED` | The deck holds a card you don't own. Not sent yet: every card is owned until there is a collection. |
 | `DISPLAY_NAME` | `POST /v1/auth/guest` rejected the display name. HTTP 400, not a WebSocket error. |
 | `DEVICE_TOKEN` | `POST /v1/auth/guest` rejected the device token. HTTP 401, not a WebSocket error. Clear the stored token and log in with a display name. |
 | `RATE_LIMITED` (HTTP) | `POST /v1/auth/guest` was called too often from one address. HTTP 429 with a `Retry-After` header in seconds. |
@@ -198,6 +202,44 @@ Codes are 6 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`. Matching ignores
 
 Disconnecting before the match starts leaves the room the same way `room.leave` does.
 
+## Decks
+
+Players keep several decks on the server. A deck is a name, the two patron Gods (one per lane) and `deckSize` (15) card ids of the patrons' faction: Humans, Heroes and Gods other than the patrons. The deck's Humans and Heroes are the draw pile, and the opening hand is drawn from them at random. Its Gods are never drawn: they are the only Gods Divine Favour can give, and a deck with no other Gods gets no Favour. The limits come from the rules package (`MythicDeckRules`) and may change after balance passes, so read them from `rules` instead of hard-coding them. Decks are private: no message tells another player anything about your decks.
+
+All four are commands with a result, sent at any time, also during a match.
+
+`deck.list` `{}` →
+
+```json
+{
+  "decks": [
+    {
+      "id": "3f0c…", "name": "Storm", "faction": "GREEK",
+      "offense": "GR17", "defense": "GR15",
+      "cards": ["GR16", "GR18", "GR06", "…"],
+      "counts": { "gods": 2, "heroes": 4, "humans": 9 },
+      "valid": true,
+      "updatedAt": "2026-12-25T11:20:00.0000000+00:00"
+    }
+  ],
+  "rules": {
+    "deckSize": 15, "maxGods": 3, "maxHeroes": 5, "maxHumans": 10, "minMortals": 5,
+    "humanCopies": 2, "heroCopies": 1, "godCopies": 1, "openingHand": 5,
+    "maxDecks": 20, "maxNameLength": 32
+  }
+}
+```
+
+Decks are oldest first. `maxGods`, `maxHeroes` and `maxHumans` are absent when that limit is off; `maxGods` counts Gods besides the two patrons. `minMortals` is the fewest Humans and Heroes together. `valid` is false, with the reason in `problem`, when a saved deck no longer meets the current rules; such a deck can't be brought to a match until it is edited.
+
+`deck.save` `{ "id"?, "name", "offense", "defense", "cards" }` → `{ "deck": { … } }`. Without `id` it makes a new deck; with one it replaces that deck (edit). The deck is checked in full: `DECK_INVALID` with the rule broken, `DECK_LIMIT`, `DECK_NOT_FOUND` for an id you don't have, and `PAYLOAD_INVALID` for an empty name, a name over `maxNameLength` characters, or a name with control characters. Names are trimmed.
+
+`deck.rename` `{ "id", "name" }` → `{ "deck": { … } }`.
+
+`deck.delete` `{ "id" }` → `{ "id", "deleted": true }`, or `DECK_NOT_FOUND`.
+
+On a server with no database (`ConnectionStrings:Godwoven` empty) decks are kept in memory and are lost when the process restarts.
+
 ## Match (v3)
 
 Matches run the v0.3 rules engine (`Yggdrasil.Rules.Mythic`, 60 cards plus Baldr): two lanes, best of 9, first to 5 round wins. The rules are in Yggdrasil's `Docs/MYTHIC-V03.md`. The wire DTOs are in `Yggdrasil.Protocol` (`MythicPayloads.cs`), and the server maps the engine with `MythicProtocol` from `Yggdrasil.Protocol.Mythic`.
@@ -230,7 +272,16 @@ Every match (queue, friend room, against the AI, and rematches) starts with a bl
    { "offense": "GR19", "defense": "GR18" }
    ```
 
-   `offense` goes in the Offense lane and `defense` in the Defense lane. Both must be different Gods of your faction. The result is `{ "accepted": true }`. You can send it again to change your pick until both seats have picked. Errors: `PAYLOAD_INVALID` (missing ids, not a God, the same God twice, or another faction's God, with the reason as `message`) and `WRONG_PHASE` when no pick is open.
+   `offense` goes in the Offense lane and `defense` in the Defense lane. Both must be different Gods of your faction. With only the two patrons you play your faction's starter deck. To bring a deck, send one of:
+
+   ```json
+   { "deckId": "3f0c…" }
+   { "offense": "GR17", "defense": "GR15", "deck": ["GR16", "GR18", "GR06", "…"] }
+   ```
+
+   `deckId` is a saved deck; its patrons and cards are used, so send it on its own. `deck` is a deck list checked like `deck.save`. Either way the deck must be of your faction for this match (the faction from `queue.join`, `room.create` or `room.join`), so queue with the deck's faction. The deck is checked again here, because the rules may have changed since it was saved. `deckGods` is refused: the server works out the Divine Favour Gods from the deck. The result is `{ "accepted": true }`. You can send it again to change your pick until both seats have picked. Errors: `PAYLOAD_INVALID` (missing ids, not a God, the same God twice, another faction's God, `deckGods`, or `deckId` together with other fields, with the reason as `message`), `DECK_INVALID`, `DECK_NOT_FOUND`, `CARD_NOT_OWNED`, and `WRONG_PHASE` when no pick is open. After a reconnect, `current` in `match.v3.pick` shows your patrons and `deckId` your saved deck, if you picked with one.
+
+   The opponent never sees your deck, its id or its cards. Like every seat's state, theirs shows your patrons once the match starts, and the counts the rules engine makes public: cards in hand and draw pile, and `pantheonCount`, how many Gods Divine Favour could still give you.
 
 3. After each accepted pick both seats receive `match.v3.picked` (no `seq`). It says who has picked, never what:
 
@@ -238,7 +289,7 @@ Every match (queue, friend room, against the AI, and rematches) starts with a bl
    { "matchId": "…", "seat": "a", "seatIndex": 0, "picked": [true, false] }
    ```
 
-4. When both have picked, or after `patronPickSeconds` (default 30), the match starts as described in [Start](#start). A seat that had not picked gets its starter pair, and `match.v3.started` marks it `"autoPicked": true`. The AI picks two random Gods of its faction at once.
+4. When both have picked, or after `patronPickSeconds` (default 30), the match starts as described in [Start](#start). A seat that had not picked gets its starter pair and starter deck, and `match.v3.started` marks it `"autoPicked": true`. The AI picks two random Gods of its faction at once.
 
 While the pick is open, `match.v3.play`, `match.v3.choose` and `match.v3.pass` are `WRONG_PHASE`, and `queue.join`, `room.create` and `room.join` are `ALREADY_IN_MATCH`. `match.leave`, `match.concede` and `match.forfeit` cancel the pick for both seats, which then receive `match.v3.pick_cancelled` (no `seq`) and are free again:
 
@@ -410,7 +461,8 @@ Native Android and Windows builds send no `Origin` header, so CORS does not affe
 
 - Guest login, then the WebSocket, then `session.ping` → `session.pong`.
 - Queue (`casual`, `ranked`, `ai`) and friend-room screens from the messages above, with an optional faction picker.
-- A patron pick screen: on `match.v3.pick`, show the faction's Gods and a countdown to `deadline`, send `match.v3.patrons`, show `match.v3.picked`, and handle `match.v3.pick_cancelled`.
+- A deck screen from `deck.list`, `deck.save`, `deck.rename` and `deck.delete`, with counters and limits from `rules`, and `problem` shown on decks that are no longer valid.
+- A patron pick screen: on `match.v3.pick`, show the faction's Gods (or the player's decks of that faction) and a countdown to `deadline`, send `match.v3.patrons` with the patrons or a `deckId`, show `match.v3.picked`, and handle `match.v3.pick_cancelled`.
 - A board driven only by `match.v3.state` and `match.v3.resolved`. Animate `resolved.events` in order, then adopt `resolved.state`.
 - Inputs from the local seat only when `state.seatToAct` is your seat: `match.v3.choose` when `state.choice` is set, otherwise `match.v3.play` from `state.legalPlays` or `match.v3.pass`. `match.concede`, `match.leave`, `match.forfeit`, and `match.rematch` can be sent any time.
 - A countdown from `match.v3.clock`.
@@ -418,4 +470,4 @@ Native Android and Windows builds send no `Origin` header, so CORS does not affe
 - Reconnect: store the last applied `seq`, open a new socket with the same token, `session.resume` with that `afterSeq`, adopt `state`, and dedupe by `seq`.
 - Show `payload.message` from errors. Do not infer a new board from a rejected command.
 
-Collection, chests, and the meta profile stay on the client until a separate service exists. Message names, error codes, and payload DTOs live in `Yggdrasil.Protocol`. `match.v3.started`, `match.v3.clock`, and the v3 resume result are defined in this server (`src/Godwoven.Server/Matches/V3Wire.cs`) until they move there.
+Saved decks live on the server. Collection, chests, and the meta profile stay on the client until a separate service exists. Message names, error codes, and payload DTOs live in `Yggdrasil.Protocol`. `match.v3.started`, `match.v3.clock`, and the v3 resume result are defined in this server (`src/Godwoven.Server/Matches/V3Wire.cs`) until they move there.

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Threading.Channels;
 using Godwoven.Server.Auth;
+using Godwoven.Server.Decks;
 using Godwoven.Server.Matchmaking;
 using Godwoven.Server.Observability;
 using Godwoven.Server.Rooms;
@@ -73,7 +74,10 @@ public sealed class GameCoordinator : IGameCoordinator
         public required int Seed;
         public string? PreviousMatchId;
         public DateTimeOffset Deadline;
-        public readonly List<string>?[] Picks = new List<string>?[2];
+        /// <summary>Each seat's checked engine seat (patrons, deck, Divine Favour Gods), built by DeckService only.</summary>
+        public readonly MythicSeatSetup?[] Picks = new MythicSeatSetup?[2];
+        /// <summary>The saved deck each seat brought, if any.</summary>
+        public readonly string?[] DeckIds = new string?[2];
         public readonly bool[] AutoPicked = new bool[2];
         public bool Closed;
         public CancellationTokenSource Timer = new();
@@ -83,6 +87,7 @@ public sealed class GameCoordinator : IGameCoordinator
     }
 
     readonly IPlayerRepository _players;
+    readonly DeckService _decks;
     readonly IMatchJournal _journal;
     readonly IMatchmaker _matchmaker;
     readonly IRoomBook _rooms;
@@ -100,6 +105,7 @@ public sealed class GameCoordinator : IGameCoordinator
 
     public GameCoordinator(
         IPlayerRepository players,
+        DeckService decks,
         IMatchJournal journal,
         IMatchmaker matchmaker,
         IRoomBook rooms,
@@ -109,6 +115,7 @@ public sealed class GameCoordinator : IGameCoordinator
         ILogger<GameCoordinator> logger)
     {
         _players = players;
+        _decks = decks;
         _journal = journal;
         _matchmaker = matchmaker;
         _rooms = rooms;
@@ -169,6 +176,7 @@ public sealed class GameCoordinator : IGameCoordinator
                 Msg.RoomLeave => LeaveRoom(player.Id, id),
                 Msg.RoomStart => await StartRoomAsync(player, id, sink, ct),
                 Msg.V3Patrons => await PickPatronsAsync(player.Id, id, payload, ct),
+                _ when DeckService.Handles(type) => await _decks.CommandAsync(player.Id, type, id, payload, ct),
                 Msg.MatchRematch => await RematchAsync(player, id, ct),
                 Msg.MatchLeave or Msg.MatchConcede => await LeaveOrConcedeAsync(player, type, id, payload, ct),
                 Msg.V3Play or Msg.V3Choose or Msg.V3Pass or Msg.MatchForfeit => await MatchCommandAsync(player.Id, type, id, payload, ct),
@@ -564,7 +572,7 @@ public sealed class GameCoordinator : IGameCoordinator
                 if (IsAi(player.Id))
                 {
                     // The random AI picks two random patrons of its faction at once.
-                    draft.Picks[seat] = MythicDecks.RandomGods(draft.Factions[seat], random).Gods.ToList();
+                    draft.Picks[seat] = DeckService.PatronSeat(MythicDecks.RandomGods(draft.Factions[seat], random).Gods, player.DisplayName);
                     continue;
                 }
                 var presence = Require(player.Id);
@@ -590,22 +598,27 @@ public sealed class GameCoordinator : IGameCoordinator
     async Task<Envelope> PickPatronsAsync(string playerId, string id, JsonElement? payload, CancellationToken ct)
     {
         PatronDraft? draft;
-        bool complete;
+        string faction;
+        string name;
         lock (_gate)
         {
             var presence = Require(playerId);
             if (presence.DraftId == null || !_drafts.TryGetValue(presence.DraftId, out draft) || draft.Closed)
                 return Envelope.Error(id, Err.Phase, "There is no patron pick open.", presence.MatchId);
             var seat = draft.SeatOf(playerId);
-            V3PatronPicksPayload? picks;
-            try { picks = Body<V3PatronPicksPayload>(payload); }
-            catch (JsonException) { picks = null; }
-            if (picks == null) return Envelope.Error(id, Err.Payload, "match.v3.patrons needs offense and defense God ids.", draft.Id);
-            if (!MythicProtocol.TryPatrons(picks, out var gods, out var error))
-                return Envelope.Error(id, Err.Payload, error ?? "Those patrons are not allowed.", draft.Id);
-            if (MythicCatalog.Get(gods![0]).Faction != draft.Factions[seat])
-                return Envelope.Error(id, Err.Payload, "Pick two Gods of your faction, " + draft.Factions[seat] + ".", draft.Id);
-            draft.Picks[seat] = gods;
+            faction = draft.Factions[seat];
+            name = draft.Player(seat).DisplayName;
+        }
+        // The deck is loaded and checked outside the gate: a saved deck may come from the database.
+        var choice = await _decks.PickSeatAsync(playerId, name, faction, payload, ct);
+        if (!choice.Ok) return Envelope.Error(id, choice.Code!, choice.Message!, draft.Id);
+        bool complete;
+        lock (_gate)
+        {
+            if (draft.Closed) return Envelope.Error(id, Err.Phase, "There is no patron pick open.", draft.Id);
+            var seat = draft.SeatOf(playerId);
+            draft.Picks[seat] = choice.Seat;
+            draft.DeckIds[seat] = choice.DeckId;
             complete = draft.Complete;
             if (complete) Close(draft);
             var picked = new V3PickedPayload
@@ -686,7 +699,7 @@ public sealed class GameCoordinator : IGameCoordinator
         for (var seat = 0; seat < 2; seat++)
         {
             if (draft.Picks[seat] != null) continue;
-            draft.Picks[seat] = MythicDecks.StarterPatrons(draft.Factions[seat]).ToList();
+            draft.Picks[seat] = DeckService.PatronSeat(MythicDecks.StarterPatrons(draft.Factions[seat]), draft.Player(seat).DisplayName);
             draft.AutoPicked[seat] = true;
         }
     }
@@ -757,7 +770,8 @@ public sealed class GameCoordinator : IGameCoordinator
             Starter = MythicProtocol.StarterPatrons(faction),
             Seconds = Math.Max(0, (int)Math.Ceiling(left.TotalSeconds)),
             Deadline = draft.Deadline.ToString("O"),
-            Current = current == null ? null : new V3PatronPicksPayload { Offense = current[0], Defense = current[1] },
+            Current = current == null ? null : new V3PatronPicksPayload { Offense = current.Gods[0], Defense = current.Gods[1] },
+            DeckId = draft.DeckIds[seat],
             Opponent = Person(draft.Player(1 - seat)),
             Rematch = draft.PreviousMatchId != null,
             PreviousMatchId = draft.PreviousMatchId
@@ -782,8 +796,8 @@ public sealed class GameCoordinator : IGameCoordinator
         var previousMatchId = draft.PreviousMatchId;
         var actor = new MatchActor(
             id, mode,
-            new MatchSeat(first.Id, first.DisplayName, draft.Factions[0], IsAi(first.Id), draft.Picks[0]!, draft.AutoPicked[0]),
-            new MatchSeat(second.Id, second.DisplayName, draft.Factions[1], IsAi(second.Id), draft.Picks[1]!, draft.AutoPicked[1]),
+            new MatchSeat(first.Id, first.DisplayName, draft.Factions[0], IsAi(first.Id), draft.Picks[0]!, draft.AutoPicked[0], draft.DeckIds[0]),
+            new MatchSeat(second.Id, second.DisplayName, draft.Factions[1], IsAi(second.Id), draft.Picks[1]!, draft.AutoPicked[1], draft.DeckIds[1]),
             seed,
             TimeSpan.FromSeconds(_options.TurnTimeoutSeconds),
             TimeSpan.FromMilliseconds(Math.Max(0, _options.AiThinkMilliseconds)),

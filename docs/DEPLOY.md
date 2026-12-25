@@ -116,7 +116,7 @@ server {
 
 ## Backups
 
-The database volume is `godwoven-pg` in the `godwoven-prod` project. Guest accounts, ratings, and the public match log live there. Live boards do not.
+The database volume is `godwoven-pg` in the `godwoven-prod` project. Guest accounts, ratings, saved decks, and the match log live there. Live boards do not.
 
 Dump from the running container:
 
