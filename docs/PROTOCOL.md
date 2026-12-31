@@ -202,7 +202,7 @@ Players can sign in with Google on Windows and Android with no Google SDK in the
    | `switched` | The device had another account and now plays as the Google account's player. |
    | `created` | A new player linked to this Google account: the device had no account, or its account already had a different Google account. |
 
-   `displayName` is used only for `linked` (it renames the device's own account, as in the guest login) and `created` (the new player's name). For `signed_in` and `switched` it is ignored: an existing account keeps its name. A new player without one is named after the Google account's first name, cleaned up to the display name rules, or `Wanderer` and four digits. Check `displayName` in the answer rather than assuming the one sent. `returning` is false only for `created`.
+   `displayName` is used only for `linked` (it renames the device's own account, as in the guest login) and `created` (the new player's name). For `signed_in` and `switched` it is ignored: an existing account keeps its name. A new player without one is named `Wanderer` and four digits, such as `Wanderer4821`, which meets the display name rules. Ask such a player to choose a public name. The server asks Google only for `openid`, so it never receives the person's name, email or picture, and never shows them to other players. Check `displayName` in the answer rather than assuming the one sent. `returning` is false only for `created`.
 
    A sign-in is used once: after a 200, its `loginId`, `secret` and `ticket` stop working. After `GOOGLE_IN_USE` it stays open, so `finish` can be sent again with `switchAccount: true` until it expires.
 

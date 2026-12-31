@@ -21,7 +21,7 @@ public class GoogleSignInTests
             "https://google.test/auth?state=" + Uri.EscapeDataString(state) + "&redirect_uri=" + Uri.EscapeDataString(redirectUri);
 
         public Task<GoogleUser?> ExchangeAsync(string code, string codeVerifier, string redirectUri, string nonce, CancellationToken cancellationToken) =>
-            Task.FromResult(code == "deny" ? null : new GoogleUser("sub-" + code, code, code + " Example"));
+            Task.FromResult(code == "deny" ? null : new GoogleUser("sub-" + code));
     }
 
     internal static void UseFakeGoogle(IServiceCollection services)
@@ -157,7 +157,7 @@ public class GoogleSignInTests
         var http = Http(app);
         var owner = await SignIn(http, "bram");
         Assert.Equal("created", S(owner, "result"));
-        Assert.Equal("bram", S(owner, "displayName"));
+        Assert.Matches("^Wanderer[0-9]{4}$", S(owner, "displayName"));
         Assert.False(owner.GetProperty("returning").GetBoolean());
 
         var guest = await Guest(http, "Cleo");
@@ -166,7 +166,7 @@ public class GoogleSignInTests
         var (status, refused) = await Finish(http, started, returned.Ticket, S(guest, "deviceToken"));
         Assert.Equal(HttpStatusCode.Conflict, status);
         Assert.Equal("GOOGLE_IN_USE", S(refused, "code"));
-        Assert.Equal("bram", S(refused, "accountName"));
+        Assert.Equal(S(owner, "displayName"), S(refused, "accountName"));
 
         // Nothing changed: the guest is still a guest.
         Assert.Equal("guest", S(await Guest(http, null, S(guest, "deviceToken")), "account"));
@@ -287,12 +287,15 @@ public class GoogleSignInTests
     }
 
     [Fact]
-    public async Task Names_come_from_Google_when_none_is_sent()
+    public async Task A_new_player_without_a_name_is_a_Wanderer_never_their_Google_name()
     {
-        Assert.Equal("Zoe", GoogleAuth.NameFromGoogle(new GoogleUser("1", "Zoe", "Zoe Example")));
-        Assert.Equal("Jean-Luc", GoogleAuth.NameFromGoogle(new GoogleUser("1", "Jean-Luc!", null)));
-        Assert.Equal("Maximiliano Alej", GoogleAuth.NameFromGoogle(new GoogleUser("1", "Maximiliano Alejandro", null)));
-        Assert.Matches("^Wanderer[0-9]{4}$", GoogleAuth.NameFromGoogle(new GoogleUser("1", "李", "!!")));
+        for (var i = 0; i < 200; i++)
+        {
+            var generated = GoogleAuth.NewPlayerName();
+            Assert.Matches("^Wanderer[0-9]{4}$", generated);
+            Assert.True(DisplayNames.TryNormalize(generated, out var normalized, out var error), error);
+            Assert.Equal(generated, normalized);
+        }
 
         await using var app = new GoogleApp();
         var http = Http(app);
@@ -325,7 +328,8 @@ public class GoogleSignInTests
         await using var app = new GoogleApp();
         var http = Http(app);
         var owner = await SignIn(http, "lena");
-        Assert.Equal("lena", S(owner, "displayName"));
+        var lena = S(owner, "displayName");
+        Assert.Matches("^Wanderer[0-9]{4}$", lena);
 
         // A throwaway guest switches to the Google account: the account keeps its name.
         var guest = await Guest(http, "Throwaway");
@@ -334,14 +338,14 @@ public class GoogleSignInTests
         var (status, switched) = await Finish(http, started, returned.Ticket, S(guest, "deviceToken"), switchAccount: true, displayName: "Throwaway");
         Assert.Equal(HttpStatusCode.OK, status);
         Assert.Equal("switched", S(switched, "result"));
-        Assert.Equal("lena", S(switched, "displayName"));
+        Assert.Equal(lena, S(switched, "displayName"));
 
         // Signing in on a new device with a name keeps it too.
         started = await Start(http);
         returned = await Browser(http, started, "lena");
         var (_, signedIn) = await Finish(http, started, returned.Ticket, displayName: "Other Name");
         Assert.Equal("signed_in", S(signedIn, "result"));
-        Assert.Equal("lena", S(signedIn, "displayName"));
+        Assert.Equal(lena, S(signedIn, "displayName"));
 
         // Linking the device's own guest takes the name sent.
         var mira = await Guest(http, "Mira");
@@ -381,6 +385,8 @@ public class GoogleSignInTests
         {
             var url = S(await start.Content.ReadFromJsonAsync<JsonElement>(), "url");
             Assert.StartsWith(GoogleOAuth.AuthorizeEndpoint + "?client_id=" + Uri.EscapeDataString(options.ClientId), url);
+            // Only openid: never the profile (name, picture) or email scopes.
+            Assert.Equal("openid", Query(new Uri(url))["scope"]);
             Assert.Contains("redirect_uri=" + Uri.EscapeDataString(publicBaseUrl!.TrimEnd('/') + GoogleAuth.CallbackPath), url);
             Assert.DoesNotContain(options.ClientSecret, url);
         }

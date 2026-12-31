@@ -388,7 +388,7 @@ public static class GoogleAuth
                     continue;
                 }
 
-                var created = await players.GetOrCreateAsync(new TokenIdentity(Guid.NewGuid().ToString("N"), rename ?? NameFromGoogle(login.User)), cancellationToken);
+                var created = await players.GetOrCreateAsync(new TokenIdentity(Guid.NewGuid().ToString("N"), rename ?? NewPlayerName()), cancellationToken);
                 var outcome = await logins.LinkAsync(LoginProviders.Google, subject, created.Id, cancellationToken);
                 if (outcome == LinkOutcome.Linked)
                 {
@@ -403,7 +403,7 @@ public static class GoogleAuth
             // A sent name applies only to the device's own account (linked) or a new one (created). Signing in or
             // switching to an existing account keeps that account's name.
             var keepsName = result is ResultSignedIn or ResultSwitched;
-            var name = (keepsName ? null : rename) ?? existing?.DisplayName ?? NameFromGoogle(login.User);
+            var name = (keepsName ? null : rename) ?? existing?.DisplayName ?? NewPlayerName();
             var player = await players.GetOrCreateAsync(new TokenIdentity(playerId, name), cancellationToken);
             book.Close(login);
             return GuestAuth.Answer(player, tokens, clock, options.Value, returning: result != ResultCreated, account: LoginProviders.Google, result: result);
@@ -414,18 +414,9 @@ public static class GoogleAuth
         }
     }
 
-    /// <summary>A first display name from the Google profile, cleaned up to the name rules.</summary>
-    public static string NameFromGoogle(GoogleUser user)
-    {
-        foreach (var raw in new[] { user.GivenName, user.Name })
-        {
-            if (string.IsNullOrWhiteSpace(raw)) continue;
-            var cleaned = new string(raw.Where(ch => char.IsLetterOrDigit(ch) || ch is ' ' or '_' or '-').ToArray()).Trim();
-            if (cleaned.Length > DisplayNames.MaxLength) cleaned = cleaned[..DisplayNames.MaxLength].Trim();
-            if (DisplayNames.TryNormalize(cleaned, out var name, out _)) return name;
-        }
-        return "Wanderer" + RandomNumberGenerator.GetInt32(1000, 10000);
-    }
+    /// <summary>The name of a player created by Google sign-in without one: "Wanderer" and four digits. Never taken from
+    /// Google, which is not asked for the person's name, so a real name is never shown to other players.</summary>
+    public static string NewPlayerName() => "Wanderer" + RandomNumberGenerator.GetInt32(1000, 10000);
 
     static IResult NotFound() =>
         Error(LoginNotFound, "This sign-in has expired or was already used. Start again.", StatusCodes.Status404NotFound);

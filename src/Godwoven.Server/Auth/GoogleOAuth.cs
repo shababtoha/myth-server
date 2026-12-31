@@ -7,8 +7,9 @@ using Microsoft.IdentityModel.Tokens;
 
 namespace Godwoven.Server.Auth;
 
-/// <summary>The Google account a sign-in proved: <c>sub</c> is the stable id; the names are only for a first display name.</summary>
-public sealed record GoogleUser(string Subject, string? GivenName, string? Name);
+/// <summary>The Google account a sign-in proved: only <c>sub</c>, the stable id. The server asks for <c>openid</c> alone, so it never
+/// receives the person's name, email or picture.</summary>
+public sealed record GoogleUser(string Subject);
 
 /// <summary>Talks to Google. Tests swap it for a fake.</summary>
 public interface IGoogleOAuth
@@ -71,7 +72,7 @@ public sealed class GoogleOAuth : IGoogleOAuth
             "client_id=" + Uri.EscapeDataString(_options.ClientId.Trim()),
             "redirect_uri=" + Uri.EscapeDataString(redirectUri),
             "response_type=code",
-            "scope=" + Uri.EscapeDataString("openid profile"),
+            "scope=openid",
             "state=" + Uri.EscapeDataString(state),
             "nonce=" + Uri.EscapeDataString(nonce),
             "code_challenge=" + Uri.EscapeDataString(codeChallenge),
@@ -130,7 +131,7 @@ public sealed class GoogleOAuth : IGoogleOAuth
             if (principal.FindFirst("nonce")?.Value != nonce) return null;
             var subject = principal.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
             if (string.IsNullOrWhiteSpace(subject)) return null;
-            return new GoogleUser(subject, principal.FindFirst("given_name")?.Value, principal.FindFirst("name")?.Value);
+            return new GoogleUser(subject);
         }
         catch (Exception exception) when (exception is SecurityTokenException or ArgumentException or InvalidOperationException or IOException)
         {
