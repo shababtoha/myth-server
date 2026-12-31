@@ -104,13 +104,15 @@ Response, HTTP 200:
   "expiresAt": "2026-12-18T11:00:00.0000000+00:00",
   "deviceToken": "<jwt>",
   "deviceTokenExpiresAt": "2027-12-17T11:00:00.0000000+00:00",
-  "returning": true
+  "returning": true,
+  "account": "guest"
 }
 ```
 
 - `accessToken` opens `/ws`. It lasts `tokenLifetimeHours` (default 24). Do not store it as the identity.
 - `deviceToken` is the identity. Store it on the device (`PlayerPrefs` is fine; it is not a password and opens no socket). It lasts `deviceTokenLifetimeDays` (default 365). Every login returns a fresh one. Replace the stored copy each time, which keeps an active player from ever expiring.
 - `returning` is `true` when the login used a device token.
+- `account` is `google` when the player has linked a Google account (see [Google sign-in](#google-sign-in)), and `guest` otherwise.
 - The first four fields are unchanged, so a client that ignores the new fields keeps working, but it gets a new player id on every login.
 
 Client flow:
@@ -142,6 +144,95 @@ Client flow:
 `matchId` is set while this player is in a match that has not ended. `rematchMatchId` is the finished match id during the 60 second rematch window, and null otherwise. `queued` is `casual` or `ranked` when they are waiting. `roomCode` is set when they are in a friend room that has not started.
 
 Inbound frames are capped at `maxMessageBytes` (default 16384). The default token bucket is 60 burst and 30 messages per second.
+
+## Google sign-in
+
+Players can sign in with Google on Windows and Android with no Google SDK in the game. The game opens Google's page in the system browser, the server talks to Google, and the browser hands a one-time ticket back to the game that started the sign-in. Guest play stays: Google is optional.
+
+### What it does to accounts
+
+- A guest who signs in with Google keeps their account. The Google account is **linked** to it: same `playerId`, display name, rating, saved decks and match history.
+- Signing in with that Google account on another device, or after reinstalling, returns the same account.
+- A player has at most one Google account, and a Google account belongs to at most one player. Accounts are never merged.
+- **The Google account already belongs to another player.** If this device plays as a guest that has no Google account, the server refuses with HTTP 409 `GOOGLE_IN_USE` and the other account's display name, and changes nothing. Show "This Google account is already used by `<accountName>`. Switch to it? Your guest account `<current name>` can't be recovered after you switch." On **Switch**, call `finish` again with `"switchAccount": true`. On **Cancel**, stay as the guest. If this device's account already has its own Google account, nothing would be lost, so the switch happens without asking.
+
+### Flow
+
+1. `POST /v1/auth/google/start` `{ "returnUrl": "…" }` → HTTP 200:
+
+   ```json
+   { "loginId": "…", "secret": "…", "url": "https://accounts.google.com/o/oauth2/v2/auth?…", "expiresAt": "2026-12-31T16:10:00.0000000+00:00" }
+   ```
+
+   Keep `secret` in memory only. It never appears in any URL, and only the game that started the sign-in has it. The sign-in lasts 10 minutes.
+
+   `returnUrl` is where the browser comes back to the game:
+   - Windows: a loopback listener the game opened, `http://127.0.0.1:<port>/<path>` (or `localhost`). Serve a short "You can return to Godwoven" page on it.
+   - Android: the app's deep link, `godwoven://<path>` (the scheme is the server's `Auth:Google:AppScheme`, default `godwoven`). Read it with `Application.deepLinkActivated` / `Application.absoluteURL`.
+
+   Anything else gets HTTP 400 `PAYLOAD_INVALID`.
+
+2. Open `url` with `Application.OpenURL`. The player picks a Google account. Google sends the browser to the server (`/v1/auth/google/callback`), the server checks the Google account, and then redirects the browser to `returnUrl` with these query parameters added:
+   - `loginId` and `ticket`: success.
+   - `loginId` and `error=cancelled`: the player closed or refused Google's page.
+   - `loginId` and `error=failed`: Google's answer couldn't be checked. Try again.
+
+   An expired or unknown sign-in shows a plain page in the browser asking the player to go back to the game and try again.
+
+3. `POST /v1/auth/google/finish`:
+
+   ```json
+   { "loginId": "…", "secret": "…", "ticket": "…", "deviceToken": "<stored, if any>", "displayName": "<optional>", "switchAccount": false }
+   ```
+
+   → HTTP 200, the guest login answer plus `account` and `result`:
+
+   ```json
+   {
+     "accessToken": "<jwt>", "playerId": "8f0c…", "displayName": "Aria", "expiresAt": "…",
+     "deviceToken": "<jwt>", "deviceTokenExpiresAt": "…", "returning": true,
+     "account": "google", "result": "linked"
+   }
+   ```
+
+   | `result` | Meaning |
+   | --- | --- |
+   | `linked` | The device's guest account is now linked to this Google account. Same `playerId`. |
+   | `signed_in` | The Google account's player, on a device that had no account or already played as it. |
+   | `switched` | The device had another account and now plays as the Google account's player. |
+   | `created` | A new player linked to this Google account: the device had no account, or its account already had a different Google account. |
+
+   `displayName` renames the player, as in the guest login. A new player without one is named after the Google account's first name, cleaned up to the display name rules, or `Wanderer` and four digits. `returning` is false only for `created`.
+
+   A sign-in is used once: after a 200, its `loginId`, `secret` and `ticket` stop working. After `GOOGLE_IN_USE` it stays open, so `finish` can be sent again with `switchAccount: true` until it expires.
+
+4. Store the new `deviceToken`, replacing the old one, and keep using `POST /v1/auth/guest` with it on later launches exactly as before. That answer now also has `account`: `guest` or `google`, so the game knows whether to offer "Link Google account".
+
+`POST /v1/auth/google/status` `{ "loginId", "secret" }` → `{ "state": "waiting" | "ready" | "cancelled" | "failed" }`. It never returns the ticket. Use it while waiting: `ready` with no ticket after a few seconds means the sign-in was finished in another browser or on another device; tell the player to finish it on this device and start again. `cancelled` and `failed` match the redirect errors.
+
+### Errors
+
+All are HTTP errors with `{ "code", "message" }`, not WebSocket errors.
+
+| HTTP | `code` | When |
+| --- | --- | --- |
+| 503 | `GOOGLE_OFF` | The server has no Google client set up. Hide the Google button when `GET /` has `"google": false`. |
+| 400 | `PAYLOAD_INVALID` | Missing fields or a `returnUrl` that is not allowed. |
+| 404 | `LOGIN_NOT_FOUND` | Unknown, expired or used sign-in, or a wrong `secret`. Start again. |
+| 401 | `TICKET_INVALID` | The ticket doesn't match, or the browser step hasn't finished. |
+| 409 | `GOOGLE_IN_USE` | See above. The body also has `accountName`. |
+| 401 | `DEVICE_TOKEN` | The `deviceToken` sent is not valid. Send `finish` again without it. |
+| 400 | `DISPLAY_NAME` | The `displayName` sent breaks the name rules. |
+| 429 | `RATE_LIMITED` | Too many `start` calls from one address (same limit as the guest login). |
+
+### Forwarded links
+
+`url` is safe to leak. Someone who starts a sign-in and sends its `url` to another person gets nothing: that person's browser returns to *their own* device's `returnUrl`, so the ticket never reaches the person who started the sign-in, and the ticket is useless without the `secret`, which never leaves the starting game.
+
+### Signing out and the socket
+
+- There is no sign-out call: tokens are not stored on the server. To sign out, close the socket, delete the stored `deviceToken` and `accessToken`, and return to the first-launch screen (type a name to play as a new guest, or sign in with Google). Signing out of a Google account loses nothing: signing in again returns it. Warn before signing out a guest with no Google account, because that account can't be recovered.
+- The socket uses `accessToken` exactly as with the guest login (`session.hello`). After `linked`, the player id is unchanged, so the open socket can stay. After `signed_in`, `switched` or `created` with a different `playerId`, close the socket and connect again with the new `accessToken`. Offer sign-in only outside a match.
 
 ## Matchmaking
 
@@ -449,11 +540,15 @@ Welcome's `matchId` tells the client that a resume is required. Until resume, th
 
 | Method | Path | Body |
 | --- | --- | --- |
-| `GET` | `/` | `{ "service": "godwoven", "protocol": 2, "websocket": "/ws" }` |
+| `GET` | `/` | `{ "service": "godwoven", "protocol": 3, "websocket": "/ws", "google": true }`. `google` is true when Google sign-in is set up on this server. |
 | `GET` | `/health` | `{ "status": "ok" }` |
 | `GET` | `/ready` | `{ "status": "ready" }`, or 503 `{ "status": "draining" }` while shutting down |
 | `GET` | `/metrics` | Prometheus text. Counters also sit on the `Godwoven.Server` meter. Needs `Authorization: Bearer <Server:MetricsToken>` when that is set. Otherwise only loopback callers get it, and everyone else gets 403. Clients never call it. |
 | `POST` | `/v1/auth/guest` | `{ "displayName", "deviceToken" }` → `{ "accessToken", "playerId", "displayName", "expiresAt", "deviceToken", "deviceTokenExpiresAt", "returning" }`. See [Guest login and returning players](#guest-login-and-returning-players). Rate limited per client address. |
+| `POST` | `/v1/auth/google/start` | `{ "returnUrl" }` → `{ "loginId", "secret", "url", "expiresAt" }`. See [Google sign-in](#google-sign-in). Rate limited per client address. |
+| `GET` | `/v1/auth/google/callback` | Google sends the browser here. Clients never call it. |
+| `POST` | `/v1/auth/google/status` | `{ "loginId", "secret" }` → `{ "state" }`. |
+| `POST` | `/v1/auth/google/finish` | `{ "loginId", "secret", "ticket", "deviceToken", "displayName", "switchAccount" }` → the guest login answer plus `account` and `result`. |
 
 Native Android and Windows builds send no `Origin` header, so CORS does not affect them. In Development, an empty `Cors:AllowedOrigins` allows any origin so a local browser build can call the guest endpoint. In every other environment an empty list allows no browser origin. List origins comma-separated, or `*` to allow all. A non-empty list also limits which browser origins may open `/ws`. Terminate TLS at a proxy. The process itself speaks HTTP.
 
