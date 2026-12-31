@@ -35,11 +35,13 @@ public class GoogleSignInTests
         protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
         {
             base.ConfigureWebHost(builder);
+            builder.UseSetting("Server:PublicBaseUrl", PublicBase);
             builder.ConfigureTestServices(UseFakeGoogle);
         }
     }
 
     internal const string Loopback = "http://127.0.0.1:52345/done";
+    internal const string PublicBase = "https://godwoven.test";
 
     internal sealed record Started(string LoginId, string Secret, string Url);
 
@@ -61,7 +63,10 @@ public class GoogleSignInTests
     /// <summary>What the browser does: Google sends it to the callback, which sends it to returnUrl.</summary>
     internal static async Task<Returned> Browser(HttpClient http, Started started, string? code, string? error = null)
     {
-        var state = Query(new Uri(started.Url))["state"];
+        var authorize = Query(new Uri(started.Url));
+        var state = authorize["state"];
+        Assert.EndsWith("/v1/auth/google/callback", authorize["redirect_uri"]);
+        Assert.StartsWith("https://", authorize["redirect_uri"]);
         var path = "/v1/auth/google/callback?state=" + Uri.EscapeDataString(state) +
                    (code != null ? "&code=" + Uri.EscapeDataString(code) : "") +
                    (error != null ? "&error=" + Uri.EscapeDataString(error) : "");
@@ -312,5 +317,72 @@ public class GoogleSignInTests
         await using var on = new GoogleApp();
         using var onInfo = await Http(on).GetAsync("/");
         Assert.True((await onInfo.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("google").GetBoolean());
+    }
+
+    [Fact]
+    public async Task A_sent_name_renames_only_the_devices_own_account_or_a_new_one()
+    {
+        await using var app = new GoogleApp();
+        var http = Http(app);
+        var owner = await SignIn(http, "lena");
+        Assert.Equal("lena", S(owner, "displayName"));
+
+        // A throwaway guest switches to the Google account: the account keeps its name.
+        var guest = await Guest(http, "Throwaway");
+        var started = await Start(http);
+        var returned = await Browser(http, started, "lena");
+        var (status, switched) = await Finish(http, started, returned.Ticket, S(guest, "deviceToken"), switchAccount: true, displayName: "Throwaway");
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal("switched", S(switched, "result"));
+        Assert.Equal("lena", S(switched, "displayName"));
+
+        // Signing in on a new device with a name keeps it too.
+        started = await Start(http);
+        returned = await Browser(http, started, "lena");
+        var (_, signedIn) = await Finish(http, started, returned.Ticket, displayName: "Other Name");
+        Assert.Equal("signed_in", S(signedIn, "result"));
+        Assert.Equal("lena", S(signedIn, "displayName"));
+
+        // Linking the device's own guest takes the name sent.
+        var mira = await Guest(http, "Mira");
+        started = await Start(http);
+        returned = await Browser(http, started, "mira");
+        var (_, linked) = await Finish(http, started, returned.Ticket, S(mira, "deviceToken"), displayName: "Mira Rose");
+        Assert.Equal("linked", S(linked, "result"));
+        Assert.Equal("Mira Rose", S(linked, "displayName"));
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("http://godwoven-server.onrender.com", false)]
+    [InlineData("not a url", false)]
+    [InlineData("https://godwoven-server.onrender.com", true)]
+    [InlineData("http://localhost:8080", true)]
+    public async Task Google_stays_off_without_a_public_https_origin(string? publicBaseUrl, bool on)
+    {
+        var options = new GoogleOptions { ClientId = "id.apps.googleusercontent.com", ClientSecret = "test-secret" };
+        Assert.Equal(on, GoogleOAuth.WhyOff(options, publicBaseUrl) == null);
+        Assert.NotNull(GoogleOAuth.WhyOff(new GoogleOptions(), "https://godwoven-server.onrender.com"));
+
+        await using var app = new GodwovenApp().WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("Auth:Google:ClientId", options.ClientId);
+            builder.UseSetting("Auth:Google:ClientSecret", options.ClientSecret);
+            builder.UseSetting("Server:PublicBaseUrl", publicBaseUrl ?? "");
+        });
+        var http = Http(app);
+        using var info = await http.GetAsync("/");
+        Assert.Equal(HttpStatusCode.OK, info.StatusCode);
+        Assert.Equal(on, (await info.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("google").GetBoolean());
+        using var start = await http.PostAsJsonAsync("/v1/auth/google/start", new { returnUrl = Loopback });
+        Assert.Equal(on ? HttpStatusCode.OK : HttpStatusCode.ServiceUnavailable, start.StatusCode);
+        if (on)
+        {
+            var url = S(await start.Content.ReadFromJsonAsync<JsonElement>(), "url");
+            Assert.StartsWith(GoogleOAuth.AuthorizeEndpoint + "?client_id=" + Uri.EscapeDataString(options.ClientId), url);
+            Assert.Contains("redirect_uri=" + Uri.EscapeDataString(publicBaseUrl!.TrimEnd('/') + GoogleAuth.CallbackPath), url);
+            Assert.DoesNotContain(options.ClientSecret, url);
+        }
     }
 }

@@ -202,7 +202,7 @@ Players can sign in with Google on Windows and Android with no Google SDK in the
    | `switched` | The device had another account and now plays as the Google account's player. |
    | `created` | A new player linked to this Google account: the device had no account, or its account already had a different Google account. |
 
-   `displayName` renames the player, as in the guest login. A new player without one is named after the Google account's first name, cleaned up to the display name rules, or `Wanderer` and four digits. `returning` is false only for `created`.
+   `displayName` is used only for `linked` (it renames the device's own account, as in the guest login) and `created` (the new player's name). For `signed_in` and `switched` it is ignored: an existing account keeps its name. A new player without one is named after the Google account's first name, cleaned up to the display name rules, or `Wanderer` and four digits. Check `displayName` in the answer rather than assuming the one sent. `returning` is false only for `created`.
 
    A sign-in is used once: after a 200, its `loginId`, `secret` and `ticket` stop working. After `GOOGLE_IN_USE` it stays open, so `finish` can be sent again with `switchAccount: true` until it expires.
 
@@ -216,13 +216,13 @@ All are HTTP errors with `{ "code", "message" }`, not WebSocket errors.
 
 | HTTP | `code` | When |
 | --- | --- | --- |
-| 503 | `GOOGLE_OFF` | The server has no Google client set up. Hide the Google button when `GET /` has `"google": false`. |
+| 503 | `GOOGLE_OFF` | Google sign-in is off on this server: no Google client, or no public `https` origin to return to. Hide the Google button when `GET /` has `"google": false`. |
 | 400 | `PAYLOAD_INVALID` | Missing fields or a `returnUrl` that is not allowed. |
 | 404 | `LOGIN_NOT_FOUND` | Unknown, expired or used sign-in, or a wrong `secret`. Start again. |
 | 401 | `TICKET_INVALID` | The ticket doesn't match, or the browser step hasn't finished. |
 | 409 | `GOOGLE_IN_USE` | See above. The body also has `accountName`. |
 | 401 | `DEVICE_TOKEN` | The `deviceToken` sent is not valid. Send `finish` again without it. |
-| 400 | `DISPLAY_NAME` | The `displayName` sent breaks the name rules. |
+| 400 | `DISPLAY_NAME` | The `displayName` sent breaks the name rules (checked even when it would be ignored). |
 | 429 | `RATE_LIMITED` | Too many `start` calls from one address (same limit as the guest login). |
 
 ### Forwarded links

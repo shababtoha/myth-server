@@ -250,16 +250,9 @@ public static class GoogleAuth
 
     static string WithQuery(string url, string query) => url + (url.Contains('?') ? "&" : "?") + query;
 
-    static string CallbackUri(HttpRequest request, ServerOptions server)
-    {
-        var publicBase = (server.PublicBaseUrl ?? "").Trim().TrimEnd('/');
-        if (publicBase.Length == 0) publicBase = request.Scheme + "://" + request.Host.Value;
-        return publicBase + CallbackPath;
-    }
 
     static async Task<IResult> StartAsync(
         GoogleStartRequest? body,
-        HttpRequest request,
         IGoogleOAuth google,
         GoogleLoginBook book,
         IOptions<AuthOptions> auth,
@@ -270,7 +263,7 @@ public static class GoogleAuth
         var returnUrl = body?.ReturnUrl?.Trim();
         if (!ReturnUrlAllowed(returnUrl, auth.Value.Google.AppScheme))
             return Error(Err.Payload, "returnUrl must be a loopback http address or the app's " + auth.Value.Google.AppScheme + ":// link.", StatusCodes.Status400BadRequest);
-        var opened = book.Open(returnUrl!, CallbackUri(request, server.Value));
+        var opened = book.Open(returnUrl!, GoogleOAuth.CallbackUri(server.Value.PublicBaseUrl ?? ""));
         if (opened == null) return Error(Err.RateLimited, "Too many sign-ins are open. Try again shortly.", StatusCodes.Status429TooManyRequests);
         var (login, secret) = opened.Value;
         var challenge = GoogleLoginBook.Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(login.Verifier)));
@@ -407,7 +400,10 @@ public static class GoogleAuth
                 return Error("GOOGLE_FAILED", "The sign-in could not be finished. Try again.", StatusCodes.Status500InternalServerError);
 
             var existing = await players.FindAsync(playerId, cancellationToken);
-            var name = rename ?? existing?.DisplayName ?? NameFromGoogle(login.User);
+            // A sent name applies only to the device's own account (linked) or a new one (created). Signing in or
+            // switching to an existing account keeps that account's name.
+            var keepsName = result is ResultSignedIn or ResultSwitched;
+            var name = (keepsName ? null : rename) ?? existing?.DisplayName ?? NameFromGoogle(login.User);
             var player = await players.GetOrCreateAsync(new TokenIdentity(playerId, name), cancellationToken);
             book.Close(login);
             return GuestAuth.Answer(player, tokens, clock, options.Value, returning: result != ResultCreated, account: LoginProviders.Google, result: result);

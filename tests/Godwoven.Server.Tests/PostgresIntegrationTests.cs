@@ -73,7 +73,7 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
     public async Task Google_links_survive_a_restart()
     {
         string playerId;
-        await using (var first = PlayHost().WithWebHostBuilder(builder => Microsoft.AspNetCore.TestHost.WebHostBuilderExtensions.ConfigureTestServices(builder, GoogleSignInTests.UseFakeGoogle)))
+        await using (var first = PlayHost().WithWebHostBuilder(builder => Microsoft.AspNetCore.TestHost.WebHostBuilderExtensions.ConfigureTestServices(builder.UseSetting("Server:PublicBaseUrl", GoogleSignInTests.PublicBase), GoogleSignInTests.UseFakeGoogle)))
         {
             var http = GoogleSignInTests.Http(first);
             var guest = await GoogleSignInTests.Guest(http, "Linker");
@@ -81,7 +81,7 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
             var linked = await GoogleSignInTests.SignIn(http, "pg-linker", guest.GetProperty("deviceToken").GetString());
             Assert.Equal("linked", linked.GetProperty("result").GetString());
         }
-        await using (var second = PlayHost().WithWebHostBuilder(builder => Microsoft.AspNetCore.TestHost.WebHostBuilderExtensions.ConfigureTestServices(builder, GoogleSignInTests.UseFakeGoogle)))
+        await using (var second = PlayHost().WithWebHostBuilder(builder => Microsoft.AspNetCore.TestHost.WebHostBuilderExtensions.ConfigureTestServices(builder.UseSetting("Server:PublicBaseUrl", GoogleSignInTests.PublicBase), GoogleSignInTests.UseFakeGoogle)))
         {
             var http = GoogleSignInTests.Http(second);
             var again = await GoogleSignInTests.SignIn(http, "pg-linker");

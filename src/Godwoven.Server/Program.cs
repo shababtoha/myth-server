@@ -110,17 +110,18 @@ if (args.Contains("--migrate"))
 if (trustProxy) app.UseForwardedHeaders();
 if (signingKey == AuthOptions.DevSigningKey)
     app.Logger.LogWarning("Auth:SigningKey is the development key. Set Auth__SigningKey before this process is reachable beyond your machine.");
-if (auth.Google.Enabled)
+var googleOff = GoogleOAuth.WhyOff(auth.Google, app.Services.GetRequiredService<IOptions<ServerOptions>>().Value.PublicBaseUrl);
+if (googleOff == null)
 {
     app.Logger.LogInformation("Google sign-in is on. Its redirect URI is {Callback}.",
-        string.IsNullOrWhiteSpace(app.Services.GetRequiredService<IOptions<ServerOptions>>().Value.PublicBaseUrl)
-            ? "<this server's origin>" + GoogleAuth.CallbackPath
-            : app.Services.GetRequiredService<IOptions<ServerOptions>>().Value.PublicBaseUrl.Trim().TrimEnd('/') + GoogleAuth.CallbackPath);
+        GoogleOAuth.CallbackUri(app.Services.GetRequiredService<IOptions<ServerOptions>>().Value.PublicBaseUrl));
     if (connectionString == null)
         app.Logger.LogWarning("Google sign-in without a database: linked Google accounts are lost when the process restarts.");
 }
+else if (auth.Google.Enabled)
+    app.Logger.LogWarning("Google sign-in is off: {Reason}", googleOff);
 else
-    app.Logger.LogInformation("Google sign-in is off. Set Auth__Google__ClientId and Auth__Google__ClientSecret to turn it on.");
+    app.Logger.LogInformation("Google sign-in is off. {Reason}", googleOff);
 app.Logger.LogInformation("Match engine {Catalog}: {Cards} cards across {Factions}.",
     MatchActor.CatalogId, Yggdrasil.Rules.Mythic.MythicCatalog.All.Count, string.Join(", ", Yggdrasil.Rules.Mythic.MythicDecks.Factions));
 

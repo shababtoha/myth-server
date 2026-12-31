@@ -34,15 +34,36 @@ public sealed class GoogleOAuth : IGoogleOAuth
     readonly ILogger<GoogleOAuth> _log;
     readonly ConfigurationManager<OpenIdConnectConfiguration> _keys;
 
-    public GoogleOAuth(IOptions<AuthOptions> options, IHttpClientFactory http, ILogger<GoogleOAuth> log)
+    public GoogleOAuth(IOptions<AuthOptions> options, IOptions<ServerOptions> server, IHttpClientFactory http, ILogger<GoogleOAuth> log)
     {
         _options = options.Value.Google;
+        OffReason = WhyOff(_options, server.Value.PublicBaseUrl);
         _http = http;
         _log = log;
         _keys = new ConfigurationManager<OpenIdConnectConfiguration>(Discovery, new OpenIdConnectConfigurationRetriever(), new HttpDocumentRetriever());
     }
 
-    public bool Enabled => _options.Enabled;
+    public bool Enabled => OffReason == null;
+
+    /// <summary>Why Google sign-in is off, or null when it is on.</summary>
+    public string? OffReason { get; }
+
+    /// <summary>
+    /// Google sign-in needs the client id and secret, and a public origin to build the redirect URI from: behind a
+    /// proxy the request's own scheme is http, which Google refuses. Plain http is allowed only for a loopback host.
+    /// </summary>
+    public static string? WhyOff(GoogleOptions options, string? publicBaseUrl)
+    {
+        if (!options.Enabled) return "Set Auth__Google__ClientId and Auth__Google__ClientSecret to turn it on.";
+        var origin = (publicBaseUrl ?? "").Trim();
+        if (origin.Length == 0) return "Server__PublicBaseUrl is not set, so there is no redirect URI to give Google.";
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri) || !(uri.Scheme == Uri.UriSchemeHttps || (uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback)))
+            return "Server__PublicBaseUrl must be an https origin (or http on a loopback host), not " + origin + ".";
+        return null;
+    }
+
+    /// <summary>The redirect URI registered with Google: the public origin plus the callback path.</summary>
+    public static string CallbackUri(string publicBaseUrl) => publicBaseUrl.Trim().TrimEnd('/') + GoogleAuth.CallbackPath;
 
     public string AuthorizeUrl(string state, string codeChallenge, string nonce, string redirectUri) =>
         AuthorizeEndpoint + "?" + string.Join("&", new[]
