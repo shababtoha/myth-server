@@ -70,6 +70,34 @@ public sealed class PostgresIntegrationTests : IClassFixture<PostgresFixture>
     }
 
     [Fact]
+    public async Task Google_links_survive_a_restart()
+    {
+        string playerId;
+        await using (var first = PlayHost().WithWebHostBuilder(builder => Microsoft.AspNetCore.TestHost.WebHostBuilderExtensions.ConfigureTestServices(builder, GoogleSignInTests.UseFakeGoogle)))
+        {
+            var http = GoogleSignInTests.Http(first);
+            var guest = await GoogleSignInTests.Guest(http, "Linker");
+            playerId = guest.GetProperty("playerId").GetString()!;
+            var linked = await GoogleSignInTests.SignIn(http, "pg-linker", guest.GetProperty("deviceToken").GetString());
+            Assert.Equal("linked", linked.GetProperty("result").GetString());
+        }
+        await using (var second = PlayHost().WithWebHostBuilder(builder => Microsoft.AspNetCore.TestHost.WebHostBuilderExtensions.ConfigureTestServices(builder, GoogleSignInTests.UseFakeGoogle)))
+        {
+            var http = GoogleSignInTests.Http(second);
+            var again = await GoogleSignInTests.SignIn(http, "pg-linker");
+            Assert.Equal("signed_in", again.GetProperty("result").GetString());
+            Assert.Equal(playerId, again.GetProperty("playerId").GetString());
+            Assert.Equal("Linker", again.GetProperty("displayName").GetString());
+
+            var other = await GoogleSignInTests.Guest(http, "Taker");
+            var started = await GoogleSignInTests.Start(http);
+            var returned = await GoogleSignInTests.Browser(http, started, "pg-linker");
+            var (status, _) = await GoogleSignInTests.Finish(http, started, returned.Ticket, other.GetProperty("deviceToken").GetString());
+            Assert.Equal(System.Net.HttpStatusCode.Conflict, status);
+        }
+    }
+
+    [Fact]
     public async Task Saved_decks_survive_a_restart()
     {
         var (patrons, cards) = DeckTests.LegalDeck(Yggdrasil.Rules.Mythic.MythicCatalog.Roman);

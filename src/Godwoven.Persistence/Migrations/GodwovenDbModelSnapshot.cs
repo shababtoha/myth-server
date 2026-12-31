@@ -71,6 +71,32 @@ namespace Godwoven.Persistence.Migrations
                     b.ToTable("decks", (string)null);
                 });
 
+            modelBuilder.Entity("Godwoven.Persistence.LoginRow", b =>
+                {
+                    b.Property<string>("Provider")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("Subject")
+                        .HasMaxLength(255)
+                        .HasColumnType("character varying(255)");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("PlayerId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("Provider", "Subject");
+
+                    b.HasIndex("PlayerId", "Provider")
+                        .IsUnique();
+
+                    b.ToTable("logins", (string)null);
+                });
+
             modelBuilder.Entity("Godwoven.Persistence.MatchEventRow", b =>
                 {
                     b.Property<long>("Id")
@@ -230,6 +256,15 @@ namespace Godwoven.Persistence.Migrations
                 });
 
             modelBuilder.Entity("Godwoven.Persistence.DeckRow", b =>
+                {
+                    b.HasOne("Godwoven.Persistence.PlayerRow", null)
+                        .WithMany()
+                        .HasForeignKey("PlayerId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Godwoven.Persistence.LoginRow", b =>
                 {
                     b.HasOne("Godwoven.Persistence.PlayerRow", null)
                         .WithMany()

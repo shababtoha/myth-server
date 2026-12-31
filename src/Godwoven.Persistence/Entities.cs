@@ -47,6 +47,18 @@ public sealed class MatchEventRow
     public DateTimeOffset RecordedAt { get; set; }
 }
 
+/// <summary>
+/// An outside sign-in linked to a player, such as a Google account. A provider subject belongs to one player, and
+/// a player has at most one subject per provider.
+/// </summary>
+public sealed class LoginRow
+{
+    public string Provider { get; set; } = "";
+    public string Subject { get; set; } = "";
+    public string PlayerId { get; set; } = "";
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
 /// <summary>A player-built deck: a name, the two patron Gods and the card ids. Checked by the server, not here.</summary>
 public sealed class DeckRow
 {

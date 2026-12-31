@@ -38,7 +38,10 @@ The process reads configuration from the environment:
 | `Server__GuestAuthPerMinute` | no | Guest logins per client address per minute. Default 20. `0` turns the limit off. Behind a proxy this needs `TrustProxy`, or every player shares the proxy's address. |
 | `Server__OutboundQueueLimit` | no | Envelopes that may wait for one socket before the server drops it. Default 512. |
 | `Auth__DeviceTokenLifetimeDays` | no | How long a returning-guest device token lasts. Default 365. Rotating `Auth__SigningKey` invalidates every device token, so every guest gets a new account. |
-| `Server__PublicBaseUrl` | no | Public `https` origin. `GET /` then includes `websocketUrl` (`wss://…/ws` when the origin is `https`). |
+| `Server__PublicBaseUrl` | no | Public `https` origin. `GET /` then includes `websocketUrl` (`wss://…/ws` when the origin is `https`). Google sign-in builds its redirect URI from it, so set it whenever Google sign-in is on. |
+| `Auth__Google__ClientId` | no | Google OAuth client id (type "Web application"). With the secret, turns Google sign-in on. |
+| `Auth__Google__ClientSecret` | no | That client's secret. Set it only in the host's environment, as a secret. |
+| `Auth__Google__AppScheme` | no | The Android deep link scheme a sign-in may return to. Default `godwoven`. |
 | `Server__TrustProxy` | compose sets `true` | Trust `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` from the reverse proxy. |
 | `Logging__LogLevel__Default` | no | `Information` by default. `Debug` is noisier. |
 | `ASPNETCORE_ENVIRONMENT` | compose sets `Production` | `Production` is what makes a missing signing key fatal. |
@@ -157,3 +160,15 @@ The process has to stay running. A match dies if the host sleeps or the free tie
 - A home machine with a tunnel works for a private test. It is not a public match host unless the tunnel and the machine stay up.
 
 Android and Windows clients do not need a store listing to talk to your host. Ship the APK or the Windows build with `PUBLIC_BASE_URL` baked in as the `wss` origin.
+
+## Google sign-in
+
+Google sign-in uses one OAuth client of type **Web application**. Windows and Android need no Google client of their own: the game opens Google's page in the system browser, and Google returns to this server, which returns to the game. See "Google sign-in" in `PROTOCOL.md`.
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create or pick a project.
+2. In **Google Auth Platform**, set up branding (app name "Godwoven", a support email) with the audience **External**. While the app is in **Testing**, only the listed test users can sign in. Add yours, and **Publish app** when players should be able to sign in. The game asks only for `openid` and `profile`, which need no Google review.
+3. In **Google Auth Platform → Clients**, create a client of type **Web application**. Under **Authorized redirect URIs**, add `<Server__PublicBaseUrl>/v1/auth/google/callback`, such as `https://godwoven-server.onrender.com/v1/auth/google/callback`. Use the exact origin, with no trailing slash. The server logs this URI at startup when Google sign-in is on.
+4. Put the client id and secret straight into the host's environment as `Auth__Google__ClientId` and `Auth__Google__ClientSecret`. Never commit them or paste them into chat or issues. On Render: service → **Environment** → add both, then save and deploy.
+5. Check `GET /`: it now has `"google": true`.
+
+Google accounts are linked to players in the `logins` table. Without `ConnectionStrings__Godwoven` they are kept in memory and lost on every restart, so run Google sign-in only with a database.

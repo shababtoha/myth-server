@@ -10,6 +10,7 @@
     <ProjectReference Include="..\Godwoven.Persistence\Godwoven.Persistence.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.IdentityModel.Protocols.OpenIdConnect" Version="8.2.1" />
     <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.2.1" />
   </ItemGroup>
 </Project>

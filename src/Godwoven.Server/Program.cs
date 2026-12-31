@@ -25,6 +25,7 @@ if (connectionString == null)
 {
     builder.Services.AddSingleton<IPlayerRepository, InMemoryPlayerRepository>();
     builder.Services.AddSingleton<IDeckRepository, InMemoryDeckRepository>();
+    builder.Services.AddSingleton<ILoginRepository, InMemoryLoginRepository>();
     builder.Services.AddSingleton<IMatchJournal, DiscardingMatchJournal>();
 }
 else
@@ -32,6 +33,7 @@ else
     builder.Services.AddDbContextFactory<GodwovenDb>(options => options.UseNpgsql(connectionString));
     builder.Services.AddSingleton<IPlayerRepository, PostgresPlayerRepository>();
     builder.Services.AddSingleton<IDeckRepository, PostgresDeckRepository>();
+    builder.Services.AddSingleton<ILoginRepository, PostgresLoginRepository>();
     builder.Services.AddSingleton<PostgresMatchJournal>();
     builder.Services.AddSingleton<IMatchJournal>(services => services.GetRequiredService<PostgresMatchJournal>());
     builder.Services.AddHostedService<MatchJournalHost>();
@@ -39,6 +41,9 @@ else
 // No card collection yet: every card is owned. Swap this for the real collection when there is one.
 builder.Services.AddSingleton<ICardCollection, EveryCardOwned>();
 builder.Services.AddSingleton<Godwoven.Server.Decks.DeckService>();
+builder.Services.AddHttpClient();
+builder.Services.AddSingleton<IGoogleOAuth, GoogleOAuth>();
+builder.Services.AddSingleton<GoogleLoginBook>();
 builder.Services.AddSingleton<IMatchmaker, Matchmaker>();
 builder.Services.AddSingleton<IRoomBook, RoomBook>();
 builder.Services.AddSingleton<ServerMetrics>();
@@ -105,6 +110,17 @@ if (args.Contains("--migrate"))
 if (trustProxy) app.UseForwardedHeaders();
 if (signingKey == AuthOptions.DevSigningKey)
     app.Logger.LogWarning("Auth:SigningKey is the development key. Set Auth__SigningKey before this process is reachable beyond your machine.");
+if (auth.Google.Enabled)
+{
+    app.Logger.LogInformation("Google sign-in is on. Its redirect URI is {Callback}.",
+        string.IsNullOrWhiteSpace(app.Services.GetRequiredService<IOptions<ServerOptions>>().Value.PublicBaseUrl)
+            ? "<this server's origin>" + GoogleAuth.CallbackPath
+            : app.Services.GetRequiredService<IOptions<ServerOptions>>().Value.PublicBaseUrl.Trim().TrimEnd('/') + GoogleAuth.CallbackPath);
+    if (connectionString == null)
+        app.Logger.LogWarning("Google sign-in without a database: linked Google accounts are lost when the process restarts.");
+}
+else
+    app.Logger.LogInformation("Google sign-in is off. Set Auth__Google__ClientId and Auth__Google__ClientSecret to turn it on.");
 app.Logger.LogInformation("Match engine {Catalog}: {Cards} cards across {Factions}.",
     MatchActor.CatalogId, Yggdrasil.Rules.Mythic.MythicCatalog.All.Count, string.Join(", ", Yggdrasil.Rules.Mythic.MythicDecks.Factions));
 
@@ -115,7 +131,7 @@ if (!anyOrigin)
     foreach (var origin in allowedOrigins) socketOptions.AllowedOrigins.Add(origin);
 app.UseWebSockets(socketOptions);
 
-app.MapGet("/", (IOptions<ServerOptions> serverOptions) =>
+app.MapGet("/", (IOptions<ServerOptions> serverOptions, IGoogleOAuth google) =>
 {
     var publicBase = (serverOptions.Value.PublicBaseUrl ?? "").Trim().TrimEnd('/');
     string? socketUrl = null;
@@ -128,14 +144,15 @@ app.MapGet("/", (IOptions<ServerOptions> serverOptions) =>
             socketBase = "ws://" + socketBase["http://".Length..];
         socketUrl = socketBase + "/ws";
     }
-    return Results.Json(new ServiceInfo
+    return Results.Json(new ServerInfo
     {
         Service = "godwoven",
         Protocol = Codec.Version,
         Websocket = "/ws",
         PublicBaseUrl = string.IsNullOrEmpty(publicBase) ? null : publicBase,
-        WebsocketUrl = socketUrl
-    }, ProtocolJsonContext.Default.ServiceInfo);
+        WebsocketUrl = socketUrl,
+        Google = google.Enabled
+    }, GoogleAuthJsonContext.Default.ServerInfo);
 });
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 app.MapGet("/ready", (ServerMetrics metrics) => metrics.Draining
@@ -144,6 +161,7 @@ app.MapGet("/ready", (ServerMetrics metrics) => metrics.Draining
 app.MapGet("/metrics", (HttpContext context, ServerMetrics metrics, IOptions<ServerOptions> serverOptions) =>
     MetricsAccess.Check(context, serverOptions.Value.MetricsToken) ?? Results.Text(metrics.Prometheus(), "text/plain; version=0.0.4"));
 app.MapPost("/v1/auth/guest", GuestAuth.LoginAsync).RequireRateLimiting(GuestAuth.RateLimitPolicy);
+app.MapGoogleAuth();
 app.Map("/ws", (HttpContext context, GameGateway gateway) => gateway.HandleAsync(context));
 
 app.Run();

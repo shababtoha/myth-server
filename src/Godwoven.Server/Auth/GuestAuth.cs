@@ -30,6 +30,12 @@ public sealed class GuestLoginResponse
     public string DeviceToken { get; set; } = "";
     public string DeviceTokenExpiresAt { get; set; } = "";
     public bool Returning { get; set; }
+
+    /// <summary><c>google</c> when the player has linked a Google account, else <c>guest</c>.</summary>
+    public string Account { get; set; } = "guest";
+
+    /// <summary>Google sign-in only: linked, signed_in, switched or created.</summary>
+    public string? Result { get; set; }
 }
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
@@ -80,6 +86,7 @@ public static class GuestAuth
         GuestLoginRequest? body,
         ITokenService tokens,
         IPlayerRepository players,
+        ILoginRepository logins,
         IClock clock,
         IOptions<AuthOptions> options,
         CancellationToken cancellationToken)
@@ -109,7 +116,14 @@ public static class GuestAuth
             name = existing.DisplayName;
 
         var player = await players.GetOrCreateAsync(new TokenIdentity(playerId, name), cancellationToken);
-        var hours = Math.Clamp(options.Value.TokenLifetimeHours, 1, 24 * 30);
+        var google = returning && await logins.FindSubjectAsync(player.Id, LoginProviders.Google, cancellationToken) != null;
+        return Answer(player, tokens, clock, options.Value, returning, google ? LoginProviders.Google : "guest", result: null);
+    }
+
+    /// <summary>The login answer: a socket token, and a fresh device token that brings this device back as the player.</summary>
+    public static IResult Answer(PlayerRecord player, ITokenService tokens, IClock clock, AuthOptions options, bool returning, string account, string? result)
+    {
+        var hours = Math.Clamp(options.TokenLifetimeHours, 1, 24 * 30);
         var device = tokens.IssueDevice(player.Id);
         return Results.Json(new GuestLoginResponse
         {
@@ -119,7 +133,9 @@ public static class GuestAuth
             ExpiresAt = clock.UtcNow.AddHours(hours).ToString("O"),
             DeviceToken = device.Token,
             DeviceTokenExpiresAt = device.ExpiresAt.ToString("O"),
-            Returning = returning
+            Returning = returning,
+            Account = account,
+            Result = result
         }, GuestAuthJsonContext.Default.GuestLoginResponse);
     }
 

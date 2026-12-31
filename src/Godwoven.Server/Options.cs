@@ -13,7 +13,28 @@ public sealed class AuthOptions
     /// <summary>How long a device token stays valid. Every guest login with a device token issues a fresh one.</summary>
     public int DeviceTokenLifetimeDays { get; set; } = 365;
 
+    /// <summary>Google sign-in. Off until both the client id and secret are set.</summary>
+    public GoogleOptions Google { get; set; } = new();
+
     public const string DevSigningKey = "dev-only-change-me-please-use-32b-or-more";
+}
+
+/// <summary>
+/// Google sign-in through one OAuth client of type "Web application". The secret is set only in the host's
+/// environment (<c>Auth__Google__ClientSecret</c>), never in a file.
+/// </summary>
+public sealed class GoogleOptions
+{
+    public string ClientId { get; set; } = "";
+    public string ClientSecret { get; set; } = "";
+
+    /// <summary>The Android app's deep link scheme that a sign-in may return to.</summary>
+    public string AppScheme { get; set; } = "godwoven";
+
+    public int LoginMinutes { get; set; } = 10;
+    public int MaxPendingLogins { get; set; } = 10000;
+
+    public bool Enabled => !string.IsNullOrWhiteSpace(ClientId) && !string.IsNullOrWhiteSpace(ClientSecret);
 }
 
 public sealed class ServerOptions

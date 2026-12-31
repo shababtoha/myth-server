@@ -108,6 +108,7 @@ GitHub Actions runs the test suite, the image build, and the compose end-to-end 
 | --- | --- | --- |
 | `ConnectionStrings:Godwoven` | empty | Postgres connection string. Empty keeps players and match history in memory. |
 | `Auth:SigningKey` | empty outside Development | HMAC secret, at least 32 bytes. |
+| `Auth:Google:ClientId` / `ClientSecret` | empty | Google sign-in, off until both are set. The secret goes only in the host environment. See [DEPLOY.md](docs/DEPLOY.md#google-sign-in). |
 | `Server:MaxMessageBytes` | 16384 | Largest accepted WebSocket frame. |
 | `Server:RateLimitPerSecond` / `RateLimitBurst` | 30 / 60 | Per-connection token bucket. |
 | `Server:HeartbeatIntervalSeconds` | 10 | How often the server sends `session.ping`. |
@@ -121,7 +122,7 @@ GitHub Actions runs the test suite, the image build, and the compose end-to-end 
 | `Server:MatchRetentionSeconds` | 600 | How long a finished match can still be resumed. |
 | `Server:ShutdownDrainSeconds` | 8 | How long `/ready` stays failing while sockets close. |
 
-`GET /health`, `GET /ready`, and `GET /metrics` are the process probes. `POST /v1/auth/guest` with `{ "displayName": "Aria" }` returns a guest token and a device token. Post the device token next time to come back as the same player. `/metrics` needs `Server__MetricsToken` as a bearer token, or a loopback caller.
+`GET /health`, `GET /ready`, and `GET /metrics` are the process probes. `POST /v1/auth/guest` with `{ "displayName": "Aria" }` returns a guest token and a device token. Post the device token next time to come back as the same player. `POST /v1/auth/google/start`, `/status` and `/finish` sign in with Google (see [PROTOCOL.md](docs/PROTOCOL.md#google-sign-in)). `/metrics` needs `Server__MetricsToken` as a bearer token, or a loopback caller.
 
 ## Rules
 

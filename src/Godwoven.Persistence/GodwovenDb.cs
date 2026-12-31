@@ -11,6 +11,7 @@ public sealed class GodwovenDb : DbContext
     public DbSet<MatchRow> Matches => Set<MatchRow>();
     public DbSet<MatchEventRow> MatchEvents => Set<MatchEventRow>();
     public DbSet<DeckRow> Decks => Set<DeckRow>();
+    public DbSet<LoginRow> Logins => Set<LoginRow>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -75,6 +76,18 @@ public sealed class GodwovenDb : DbContext
             entity.Property(row => row.CreatedAt).IsRequired();
             entity.Property(row => row.UpdatedAt).IsRequired();
             entity.HasIndex(row => new { row.PlayerId, row.CreatedAt });
+            entity.HasOne<PlayerRow>().WithMany().HasForeignKey(row => row.PlayerId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<LoginRow>(entity =>
+        {
+            entity.ToTable("logins");
+            entity.HasKey(row => new { row.Provider, row.Subject });
+            entity.Property(row => row.Provider).HasMaxLength(16);
+            entity.Property(row => row.Subject).HasMaxLength(255);
+            entity.Property(row => row.PlayerId).HasMaxLength(64).IsRequired();
+            entity.Property(row => row.CreatedAt).IsRequired();
+            entity.HasIndex(row => new { row.PlayerId, row.Provider }).IsUnique();
             entity.HasOne<PlayerRow>().WithMany().HasForeignKey(row => row.PlayerId).OnDelete(DeleteBehavior.Cascade);
         });
     }
